@@ -14,24 +14,23 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// cmd/sailor-v1 is the Postgres-backed v1 server: internal/api wired to a
-// real pgxpool, a loaded PlugManager, and a running reconciler, with
-// liveness/readiness/metrics endpoints and a graceful shutdown. This is
-// what Phase 10 calls "the real binary" -- the thing a CLI or the SDK can
-// be pointed at over real HTTP, as opposed to the in-process harness
-// conformance_test.go drives.
-//
-// Still missing relative to a true cutover: TLS and a bootstrap HTTP flow
-// for the very first admin (seeded directly into the store below -- see
-// seedBootstrapAdmin).
+// cmd/sailor is the v1 Sailor server: internal/api wired to Postgres or
+// MongoDB, a loaded PlugManager, and an optional reconciler, with
+// liveness/readiness/metrics endpoints, optional native TLS, and graceful
+// shutdown.
 package main
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/signal"
 	"slices"
@@ -49,19 +48,19 @@ import (
 	"github.com/sailorhq/sailor/internal/store/mongostore"
 	"github.com/sailorhq/sailor/internal/store/pgstore"
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/valyala/fasthttp"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.uber.org/zap"
 )
 
-// Store backend names for SAILOR_V1_STORE_BACKEND.
+// Store backend names for SAILOR_STORE_BACKEND.
 const (
 	backendPostgres = "postgres"
 	backendMongo    = "mongo"
 )
 
-// Version is the running build, set via -ldflags "-X main.Version=...", the
-// same convention cmd/sailor/main.go uses.
+// Version is the running build, set via -ldflags "-X main.Version=...".
 var Version string
 
 func getenv(key, def string) string {
@@ -76,20 +75,30 @@ func main() {
 	defer log.Sync()
 
 	backend := getenv("SAILOR_STORE_BACKEND", backendPostgres)
-	// backend := backendMongo
 	port := getenv("SAILOR_V1_PORT", ":7766")
 	hostURL := getenv("SAILOR_V1_HOST_URL", "127.0.0.1"+port)
+
+	masterKey, ephemeral, err := loadMasterKey(
+		os.Getenv("SAILOR_MASTER_KEY"),
+		os.Getenv("SAILOR_V1_DEV_INSECURE") == "true",
+	)
+	if err != nil {
+		log.Fatal("master key configuration failed", zap.Error(err))
+	}
+	if ephemeral {
+		log.Warn("SAILOR_V1_DEV_INSECURE=true: generated ephemeral SAILOR_MASTER_KEY; encrypted data will not survive restart")
+	}
+
+	tlsCfg, err := buildTLSConfig(os.Getenv("SAILOR_V1_TLS_CERT"), os.Getenv("SAILOR_V1_TLS_KEY"))
+	if err != nil {
+		log.Fatal("TLS configuration failed", zap.Error(err))
+	}
 
 	// Cancelled on SIGINT/SIGTERM -- the one context the reconciler, the
 	// plug connections and the HTTP server's shutdown all key off of.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// pgPool is non-nil only for the postgres backend -- it is what
-	// reconcile.Run's leader election (pg_try_advisory_lock) needs directly,
-	// since that is not abstracted behind store.Store at all. A nil pgPool
-	// is this function's own signal, below, to skip starting the reconciler
-	// rather than a special case store.Store itself has to know about.
 	var (
 		s      store.Store
 		pgPool *pgxpool.Pool
@@ -150,10 +159,8 @@ func main() {
 		log.Fatal("unknown SAILOR_STORE_BACKEND", zap.String("backend", backend))
 	}
 
-	settings, rxSettings, consoleHosts, err := loadSettings(ctx, s, envDefaults{
-		accessKey:    getenv("SAILOR_V1_ACCESS_KEY", "sailor-v1-access"),
-		secretKey:    getenv("SAILOR_V1_SECRET_KEY", "sailor-v1-secret"),
-		tokenKey:     getenv("SAILOR_V1_TOKEN_KEY", "sailor-v1-token"),
+	settings, rxSettings, consoleHosts, err := loadAndVerifySettings(ctx, s, envDefaults{
+		masterKey:    masterKey,
 		hostURL:      hostURL,
 		consoleHosts: splitHosts(getenv("SAILOR_V1_CONSOLE_HOSTS", "")),
 	})
@@ -161,7 +168,10 @@ func main() {
 		log.Fatal("loading instance settings", zap.Error(err))
 	}
 
-	if err := seedBootstrapAdmin(ctx, s); err != nil {
+	if err := seedBootstrapAdmin(ctx, s, bootstrapOpts{
+		disable:  os.Getenv("SAILOR_V1_DISABLE_BOOTSTRAP_ADMIN") == "true",
+		password: os.Getenv("SAILOR_V1_BOOTSTRAP_ADMIN_PASSWORD"),
+	}, os.Stderr); err != nil {
 		log.Fatal("seeding bootstrap admin", zap.Error(err))
 	}
 
@@ -194,10 +204,6 @@ func main() {
 	r.GET("/ready", ready)
 	r.GET("/metrics", metricsHandler(reg))
 
-	// Mirrors cmd/sailor's own handling: CORS is entirely skipped -- not even
-	// an empty-passthrough wrapper -- when no console hosts are configured,
-	// and wraps the whole router (every route alike) rather than being
-	// per-handler.
 	var handler fasthttp.RequestHandler = r.Handler
 	if len(consoleHosts) > 0 {
 		log.Info("enabling CORS for console hosts", zap.Strings("hosts", consoleHosts))
@@ -208,7 +214,18 @@ func main() {
 
 	serveErr := make(chan error, 1)
 	go func() {
-		log.Info("sailor-v1 listening", zap.String("port", port), zap.String("host_url", hostURL))
+		if tlsCfg != nil {
+			ln, err := net.Listen("tcp", port)
+			if err != nil {
+				serveErr <- err
+				return
+			}
+			tlsLn := tls.NewListener(ln, tlsCfg)
+			log.Info("sailor listening (TLS 1.2+)", zap.String("port", port), zap.String("host_url", hostURL))
+			serveErr <- srv.Serve(tlsLn)
+			return
+		}
+		log.Info("sailor listening", zap.String("port", port), zap.String("host_url", hostURL))
 		serveErr <- srv.ListenAndServe(port)
 	}()
 
@@ -227,17 +244,50 @@ func main() {
 	}
 }
 
-// healthHandler is a pure liveness check: the process is up and answering
-// HTTP at all. It never touches the database -- that is /ready's job -- so
-// a readiness probe failing (the DB is down) never also fails liveness and
-// triggers an unnecessary restart of a process that is otherwise fine.
+// loadMasterKey parses SAILOR_MASTER_KEY or, only when devInsecure is true,
+// generates an ephemeral 32-byte key for local development.
+func loadMasterKey(raw string, devInsecure bool) (key []byte, ephemeral bool, err error) {
+	if strings.TrimSpace(raw) != "" {
+		k, err := vault.ParseMasterKey(raw)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid SAILOR_MASTER_KEY: %w", err)
+		}
+		return k, false, nil
+	}
+	if devInsecure {
+		k, err := vault.GenerateMasterKey()
+		if err != nil {
+			return nil, false, err
+		}
+		return k, true, nil
+	}
+	return nil, false, errors.New("SAILOR_MASTER_KEY is required (32-byte base64 or 64-hex key); set SAILOR_V1_DEV_INSECURE=true only for local dev")
+}
+
+// buildTLSConfig builds a TLS 1.2+ config when both certFile and keyFile are
+// set, returns nil when neither is set, and fails closed if only one is set.
+func buildTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("both SAILOR_V1_TLS_CERT and SAILOR_V1_TLS_KEY must be set to enable TLS")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("loading TLS keypair: %w", err)
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}, nil
+}
+
 func healthHandler(ctx *fasthttp.RequestCtx) {
 	ctx.SetStatusCode(fasthttp.StatusOK)
 	ctx.SetBodyString("ok")
 }
 
-// readyHandlerPG reports whether this instance can actually serve a request
-// that touches storage, by pinging the pool with a bounded deadline.
 func readyHandlerPG(pool *pgxpool.Pool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
 		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -252,8 +302,6 @@ func readyHandlerPG(pool *pgxpool.Pool) fasthttp.RequestHandler {
 	}
 }
 
-// readyHandlerMongo is readyHandlerPG's analogue for the mongo backend --
-// same contract, pinging the client instead of a pgxpool.Pool.
 func readyHandlerMongo(client *mongo.Client) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
 		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -275,19 +323,14 @@ func metricsHandler(reg *metrics.Registry) fasthttp.RequestHandler {
 	}
 }
 
-// withCors mirrors cmd/sailor/handlers/cors.go's SailorCore.WithCors exactly:
-// the requesting Origin is reflected back only when it is in allowedHosts,
-// and an OPTIONS preflight is always short-circuited with a bare 200 --
-// including one from a disallowed origin, which gets the empty 200 without
-// any CORS headers, same as v0.
 func withCors(handler fasthttp.RequestHandler, allowedHosts []string) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
 		origin := string(ctx.Request.Header.Peek("Origin"))
 		if slices.Contains(allowedHosts, origin) {
 			ctx.Response.Header.Set("Access-Control-Allow-Origin", origin)
 			ctx.Response.Header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-			ctx.Response.Header.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-token, x-user, x-pass, If-None-Match")
-			ctx.Response.Header.Set("Access-Control-Expose-Headers", "x-resource-version, x-resource-encrypted, ETag")
+			ctx.Response.Header.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-token, x-user, x-pass, x-old-pass, X-Sailor-Decrypt, If-None-Match")
+			ctx.Response.Header.Set("Access-Control-Expose-Headers", "x-resource-version, x-resource-encrypted, x-resource-decrypted, ETag")
 			ctx.Response.Header.Set("Access-Control-Allow-Credentials", "true")
 		}
 
@@ -300,9 +343,6 @@ func withCors(handler fasthttp.RequestHandler, allowedHosts []string) fasthttp.R
 	}
 }
 
-// splitHosts turns a comma-separated SAILOR_V1_CONSOLE_HOSTS value into a
-// host list. Empty entries (a trailing comma, or the var being unset) are
-// dropped.
 func splitHosts(s string) []string {
 	if s == "" {
 		return nil
@@ -316,19 +356,18 @@ func splitHosts(s string) []string {
 	return out
 }
 
-// envDefaults are used only when no instance_settings row exists yet --
-// the very first boot against an empty database.
 type envDefaults struct {
-	accessKey, secretKey, tokenKey, hostURL string
-	consoleHosts                            []string
+	masterKey    []byte
+	hostURL      string
+	consoleHosts []string
 }
 
-// loadSettings reads the instance's real settings from the store, falling
-// back to env-provided defaults only when none have ever been written.
-// Once a settings row exists, it is the sole source of truth -- there is no
-// per-field fallback that could mask a field someone meant to configure but
-// left empty.
-func loadSettings(ctx context.Context, s store.Store, env envDefaults) (api.Settings, []v1.RxSetting, []string, error) {
+// loadAndVerifySettings reads instance_settings from the store and verifies
+// that SAILOR_MASTER_KEY matches the persisted key_canary. On a brand-new empty
+// database it initializes {InstanceID, KeyCanary, HostURL}.
+func loadAndVerifySettings(ctx context.Context, s store.Store, env envDefaults) (api.Settings, []v1.RxSetting, []string, error) {
+	canary := vault.MasterKeyCanary(env.masterKey)
+
 	var (
 		found    bool
 		existing store.InstanceSettings
@@ -336,6 +375,19 @@ func loadSettings(ctx context.Context, s store.Store, env envDefaults) (api.Sett
 	err := s.Begin(ctx, func(tx store.Tx) error {
 		v, err := tx.GetSettings()
 		if errors.Is(err, store.ErrNotFound) {
+			instID, err := randomHexID("inst", 12)
+			if err != nil {
+				return err
+			}
+			initial := store.InstanceSettings{
+				InstanceID: instID,
+				KeyCanary:  canary,
+				HostURL:    env.hostURL,
+			}
+			if err := tx.PutSettings(initial); err != nil {
+				return err
+			}
+			existing = initial
 			return nil
 		}
 		if err != nil {
@@ -350,8 +402,17 @@ func loadSettings(ctx context.Context, s store.Store, env envDefaults) (api.Sett
 
 	if !found {
 		return api.Settings{
-			AccessKey: env.accessKey, SecretKey: env.secretKey, TokenKey: env.tokenKey, HostURL: env.hostURL,
+			MasterKey:  env.masterKey,
+			InstanceID: existing.InstanceID,
+			HostURL:    existing.HostURL,
 		}, nil, env.consoleHosts, nil
+	}
+
+	if existing.KeyCanary == "" {
+		return api.Settings{}, nil, nil, errors.New("instance_settings is missing key_canary (database has not been migrated to Ideal v1; run sailor-migrate first)")
+	}
+	if subtle.ConstantTimeCompare([]byte(existing.KeyCanary), []byte(canary)) != 1 {
+		return api.Settings{}, nil, nil, errors.New("SAILOR_MASTER_KEY does not match database key_canary")
 	}
 
 	rx, err := rxSettingsFromRaw(existing.Raw)
@@ -363,16 +424,22 @@ func loadSettings(ctx context.Context, s store.Store, env envDefaults) (api.Sett
 	if err != nil {
 		return api.Settings{}, nil, nil, fmt.Errorf("decoding console settings: %w", err)
 	}
+	if len(consoleHosts) == 0 {
+		consoleHosts = env.consoleHosts
+	}
+
+	effectiveHostURL := existing.HostURL
+	if effectiveHostURL == "" {
+		effectiveHostURL = env.hostURL
+	}
 
 	return api.Settings{
-		AccessKey: existing.AccessKey, SecretKey: existing.SecretKey,
-		TokenKey: existing.TokenKey, HostURL: existing.HostURL,
+		MasterKey:  env.masterKey,
+		InstanceID: existing.InstanceID,
+		HostURL:    effectiveHostURL,
 	}, rx, consoleHosts, nil
 }
 
-// rxSettingsFromRaw recovers the typed plug list from the instance
-// settings' "rxs" block, which v1 otherwise carries verbatim as untyped
-// JSON (see store.InstanceSettings.Raw's doc comment).
 func rxSettingsFromRaw(raw map[string]any) ([]v1.RxSetting, error) {
 	v, ok := raw["rxs"]
 	if !ok || v == nil {
@@ -389,10 +456,6 @@ func rxSettingsFromRaw(raw map[string]any) ([]v1.RxSetting, error) {
 	return out, nil
 }
 
-// consoleHostsFromRaw recovers the CORS allow-list from the instance
-// settings' "console" block, v0's SailorSetting.Console.Hosts, which v1
-// otherwise carries verbatim as untyped JSON -- same technique as
-// rxSettingsFromRaw, for the same reason.
 func consoleHostsFromRaw(raw map[string]any) ([]string, error) {
 	v, ok := raw["console"]
 	if !ok || v == nil {
@@ -411,32 +474,94 @@ func consoleHostsFromRaw(raw map[string]any) ([]string, error) {
 	return out.Hosts, nil
 }
 
-// seedBootstrapAdmin is a stand-in for the bootstrap HTTP flow this binary
-// does not have yet: v1's users are instance-global, and CreateProjectHandler
-// no longer seeds a per-project admin the way v0's per-project bbolt DB did
-// (see Phase 7's notes), so without this there would be no way to mint the
-// very first token over HTTP at all. A no-op once the account exists.
-func seedBootstrapAdmin(ctx context.Context, s store.Store) error {
-	const bootstrapEmail = "admin@super.sailor"
-	const bootstrapPassword = "admin"
+type bootstrapOpts struct {
+	disable  bool
+	password string
+}
 
-	return s.Begin(ctx, func(tx store.Tx) error {
+const minBootstrapPasswordLen = 12
+
+// seedBootstrapAdmin creates admin@super.sailor on a brand-new database using
+// either SAILOR_V1_BOOTSTRAP_ADMIN_PASSWORD (min 12 chars) or a generated
+// 24-character random password printed once to errOut, stored as an Argon2id
+// hash. A no-op when SAILOR_V1_DISABLE_BOOTSTRAP_ADMIN=true or when the account
+// already exists.
+func seedBootstrapAdmin(ctx context.Context, s store.Store, opts bootstrapOpts, errOut io.Writer) error {
+	if opts.disable {
+		return nil
+	}
+
+	const bootstrapEmail = api.SuperAdminEmail
+
+	var generated string
+	err := s.Begin(ctx, func(tx store.Tx) error {
 		if _, err := tx.GetUser(bootstrapEmail); err == nil {
 			return nil
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
+
+		pwd := opts.password
+		if pwd != "" {
+			if len(pwd) < minBootstrapPasswordLen {
+				return fmt.Errorf("SAILOR_V1_BOOTSTRAP_ADMIN_PASSWORD must be at least %d characters", minBootstrapPasswordLen)
+			}
+		} else {
+			var err error
+			pwd, err = randomPassword(24)
+			if err != nil {
+				return err
+			}
+			generated = pwd
+		}
+
+		argonHash, err := vault.HashPassword(pwd)
+		if err != nil {
+			return err
+		}
+
 		return tx.PutUser(store.User{
-			Email:        bootstrapEmail,
-			Username:     "admin",
-			PasswordHash: sha256.Sum256([]byte(bootstrapPassword)),
-			Roles:        []string{"admin", "user"},
+			Email:          bootstrapEmail,
+			Username:       "admin",
+			PasswordArgon2: argonHash,
+			Roles:          []string{api.RoleAdmin, api.RoleUser},
 			Permissions: []string{
-				"super:*", "create_proj", "create_res", "create_dep", "deploy",
-				"view_deploy", "view_gatekeeper", "edit_gatekeeper",
-				"view_setting", "edit_setting", "edit_signal", "create_encrypted",
+				api.PermSuperAdmin, api.PermCreateProject, api.PermCreateResource,
+				api.PermCreateDeployment, api.PermDeploy, api.PermViewDeploy,
+				api.PermViewGatekeeper, api.PermEditGatekeeper, api.PermViewSetting,
+				api.PermEditSetting, api.PermEditSignal,
+				api.PermCreateEncrypted, api.PermDeployEncrypted, api.PermViewEncrypted,
 			},
 			AllowedApps: []string{"*"},
 		})
 	})
+	if err != nil {
+		return err
+	}
+
+	if generated != "" && errOut != nil {
+		fmt.Fprintf(errOut, "BOOTSTRAP ADMIN CREATED: email=%s password=%s (printed once; store securely and rotate)\n", bootstrapEmail, generated)
+	}
+	return nil
+}
+
+func randomHexID(prefix string, nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return prefix + "-" + hex.EncodeToString(b), nil
+}
+
+const pwdCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*-_"
+
+func randomPassword(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	for i := range b {
+		b[i] = pwdCharset[int(b[i])%len(pwdCharset)]
+	}
+	return string(b), nil
 }
