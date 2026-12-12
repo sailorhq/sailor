@@ -122,6 +122,9 @@ func DecryptDEK(encryptedDEK string, kek []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(data) < NonceSize {
+		return nil, errors.New("encrypted DEK too short")
+	}
 	nonce := data[:NonceSize]
 	ciphertext := data[NonceSize:]
 
