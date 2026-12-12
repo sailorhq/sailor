@@ -38,7 +38,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -49,21 +48,17 @@ import (
 	"github.com/sailorhq/sailor/pkg/vault"
 )
 
-// Decrypt reconstructs plaintext from a stored encrypted resource's release
-// content, ready to hand to Plan/Dispatch as DeployRequest.content.
+// Decrypt reconstructs plaintext from a stored encrypted resource's scoped
+// envelope, ready to hand to Plan/Dispatch as DeployRequest.content.
 //
 // "Sailor decrypts, not the plug": having the plug decrypt would put the
-// instance's KEK material on every plug host, which is exactly the
-// key-distribution problem decision 6 removes, and would make the digest a
-// plug attests to rather than one Sailor can independently verify.
-func Decrypt(content []byte, secretKey, accessKey string) ([]byte, error) {
-	secrets, err := vault.DecryptSecretData(content, secretKey, accessKey)
+// instance's master key material on every plug host, which is exactly the
+// key-distribution problem server-side decryption removes, and would make the
+// digest a plug attests to rather than one Sailor can independently verify.
+func Decrypt(content []byte, masterKey []byte, scope string) ([]byte, error) {
+	plain, err := vault.OpenScoped(masterKey, scope, content)
 	if err != nil {
 		return nil, fmt.Errorf("decrypting secret data: %w", err)
-	}
-	plain, err := json.Marshal(secrets)
-	if err != nil {
-		return nil, fmt.Errorf("marshalling decrypted secret data: %w", err)
 	}
 	return plain, nil
 }

@@ -78,19 +78,33 @@ func rxSetting(name, port, failurePolicy string) v1.RxSetting {
 // --- Decrypt ---
 
 func TestDecrypt_ReconstructsPlaintextAsJSON(t *testing.T) {
-	encrypted, err := vault.EncryptSecretData(map[string]string{"api_key": "shh"}, "sk", "ak")
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 1)
+	}
+	scope := "project:payments_api/resource:secrets"
+
+	encrypted, err := vault.SealScoped(masterKey, scope, []byte(`{"api_key":"shh"}`))
 	require.NoError(t, err)
 
-	plain, err := publish.Decrypt(encrypted, "sk", "ak")
+	plain, err := publish.Decrypt(encrypted, masterKey, scope)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"api_key":"shh"}`, string(plain))
 }
 
-func TestDecrypt_WrongKeyFails(t *testing.T) {
-	encrypted, err := vault.EncryptSecretData(map[string]string{"api_key": "shh"}, "sk", "ak")
+func TestDecrypt_WrongKeyOrScopeFails(t *testing.T) {
+	masterKey := make([]byte, 32)
+	wrongKey := make([]byte, 32)
+	wrongKey[0] = 99
+	scope := "project:payments_api/resource:secrets"
+
+	encrypted, err := vault.SealScoped(masterKey, scope, []byte(`{"api_key":"shh"}`))
 	require.NoError(t, err)
 
-	_, err = publish.Decrypt(encrypted, "wrong-key", "ak")
+	_, err = publish.Decrypt(encrypted, wrongKey, scope)
+	assert.Error(t, err)
+
+	_, err = publish.Decrypt(encrypted, masterKey, "project:other_app/resource:secrets")
 	assert.Error(t, err)
 }
 
