@@ -174,18 +174,17 @@ func ResourceCommand(cfg *CLIConfig) *cobra.Command {
 	return resourceCmd
 }
 
-// getResource fetches a resource's deployed content, decrypting it
-// client-side when the server reports it as encrypted (via the
-// x-resource-encrypted response header, surfaced on ResourceData.Encrypted) -
-// works for any encrypted resource name, not just ones literally called
-// "secret".
+// getResource fetches a resource's deployed content. Ideal v1 servers decrypt
+// encrypted resources server-side (x-resource-decrypted: true); for legacy
+// servers that return encrypted envelopes without x-resource-decrypted, it
+// falls back to client-side decryption via GetKeyPair.
 func getResource(cfg *CLIConfig, ns, app, resourceName, output string) error {
 	resData, err := cfg.SailorClient.GetResource(ns, app, resourceName)
 	if err != nil {
 		return err
 	}
 
-	if resData.Encrypted {
+	if resData.Encrypted && !resData.Decrypted {
 		var encSecrets map[string]vault.SecretRecord
 		if err := json.Unmarshal(resData.Data, &encSecrets); err != nil {
 			return err
@@ -222,7 +221,10 @@ func getResource(cfg *CLIConfig, ns, app, resourceName, output string) error {
 	}
 
 	if output != "" {
-		if err := os.WriteFile(output, resData.Data, 0755); err != nil {
+		if err := os.WriteFile(output, resData.Data, 0600); err != nil {
+			return err
+		}
+		if err := os.Chmod(output, 0600); err != nil {
 			return err
 		}
 		fmt.Println("resource written to:", output)

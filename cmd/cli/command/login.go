@@ -16,19 +16,32 @@
 package command
 
 import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/pkg/browser"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
-
-	"github.com/pkg/browser"
 )
 
 var AdminUsername = "admin@super.sailor"
+
+const oidcLoginTimeout = 2 * time.Minute
+
+type oidcLoopbackResult struct {
+	token     string
+	expiresAt string
+}
 
 func LoginCommand(cfg *CLIConfig) *cobra.Command {
 	var oidc bool
@@ -51,50 +64,10 @@ func LoginCommand(cfg *CLIConfig) *cobra.Command {
 			}
 
 			if oidc {
-				var user string
-				if isAdmin {
-					user = AdminUsername
-				} else if cfg.User != "" {
-					user = cfg.User
-				} else {
-					fmt.Print("login as: ")
-					fmt.Scan(&user)
-				}
-
-				if strings.TrimSpace(user) == "" {
-					return errors.New("user cannot be empty")
-				}
-
-				fp := time.Now().UnixNano()
-				url := fmt.Sprintf("%s/api/v1/auth/oidc?fp=%d", cfg.SailorHost, fp)
-				if err := browser.OpenURL(url); err != nil {
-					return err
-				}
-
-				// TODO :: ideally the client should create a tiny server and the client should
-				// be redirected to the server created by client
-				fmt.Println("\nsailor will wait for 15s to finish logging in...")
-				time.Sleep(15 * time.Second)
-
-				loginResp, err := cfg.SailorClient.GetToken(user, fmt.Sprint(fp))
-				if err != nil {
-					return err
-				}
-
-				if err = updateToken(cfg.Env, loginResp.Token, cfg.SailorRoot); err != nil {
-					return err
-				}
-
-				fmt.Println("logged in as:", user)
-				return nil
+				return oidcLoginFlow(cfg, browser.OpenURL, oidcLoginTimeout)
 			}
 
-			err := basicLoginFlow(cfg, isAdmin)
-			if err != nil {
-				return err
-			}
-
-			return nil
+			return basicLoginFlow(cfg, isAdmin)
 		},
 	}
 
@@ -112,14 +85,19 @@ func LoginCommand(cfg *CLIConfig) *cobra.Command {
 				return errors.New("user value cannot be empty")
 			}
 
-			fmt.Print("sailor pass: ")
+			fmt.Print("current pass (leave empty if super admin): ")
+			oldBytes, err := term.ReadPassword(int(syscall.Stdin))
+			if err != nil {
+				return err
+			}
+
+			fmt.Print("\nnew pass: ")
 			bytePassword, err := term.ReadPassword(int(syscall.Stdin))
 			if err != nil {
 				return err
 			}
 
-			pass := string(bytePassword)
-			if err := cfg.SailorClient.ChangePassword(user, pass); err != nil {
+			if err := cfg.SailorClient.ChangePasswordWithOld(user, string(oldBytes), string(bytePassword)); err != nil {
 				return err
 			}
 
@@ -130,6 +108,76 @@ func LoginCommand(cfg *CLIConfig) *cobra.Command {
 	login.AddCommand(passwd)
 
 	return login
+}
+
+// oidcLoginFlow starts an ephemeral localhost loopback callback listener on
+// 127.0.0.1:0, opens the Sailor server's OIDC authorize endpoint with
+// cli_port and a cryptographically random cli_state, waits for the verified
+// callback, and saves the opaque session token with 0600 permissions.
+func oidcLoginFlow(cfg *CLIConfig, openBrowser func(string) error, timeout time.Duration) error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("starting local OIDC callback listener: %w", err)
+	}
+	defer ln.Close()
+
+	stateBuf := make([]byte, 32)
+	if _, err := rand.Read(stateBuf); err != nil {
+		return fmt.Errorf("generating OIDC state: %w", err)
+	}
+	cliState := base64.RawURLEncoding.EncodeToString(stateBuf)
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	resCh := make(chan oidcLoopbackResult, 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		gotState := r.URL.Query().Get("state")
+		if subtle.ConstantTimeCompare([]byte(gotState), []byte(cliState)) != 1 {
+			http.Error(w, "invalid login state", http.StatusBadRequest)
+			return
+		}
+		tok := strings.TrimSpace(r.URL.Query().Get("token"))
+		if tok == "" {
+			http.Error(w, "missing token", http.StatusBadRequest)
+			return
+		}
+		exp := strings.TrimSpace(r.URL.Query().Get("expires_at"))
+
+		select {
+		case resCh <- oidcLoopbackResult{token: tok, expiresAt: exp}:
+		default:
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("Sailor login succeeded. You may close this browser tab.\n"))
+	})
+
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	authURL := fmt.Sprintf("%s/api/v1/auth/oidc?cli_port=%d&cli_state=%s",
+		strings.TrimRight(cfg.SailorHost, "/"), port, url.QueryEscape(cliState))
+	if err := openBrowser(authURL); err != nil {
+		return err
+	}
+
+	fmt.Println("\nwaiting for browser OIDC login to complete...")
+	select {
+	case res := <-resCh:
+		if err := updateToken(cfg.Env, res.token, res.expiresAt, cfg.SailorRoot); err != nil {
+			return err
+		}
+		fmt.Println("logged in via OIDC!")
+		return nil
+	case <-time.After(timeout):
+		return errors.New("OIDC login timed out waiting for browser callback")
+	}
 }
 
 func basicLoginFlow(cfg *CLIConfig, isAdmin bool) error {
@@ -159,7 +207,7 @@ func basicLoginFlow(cfg *CLIConfig, isAdmin bool) error {
 		return err
 	}
 
-	if err := updateToken(cfg.Env, loginResp.Token, cfg.SailorRoot); err != nil {
+	if err := updateToken(cfg.Env, loginResp.Token, loginResp.ExpiresAt, cfg.SailorRoot); err != nil {
 		return err
 	}
 

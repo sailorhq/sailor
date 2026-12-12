@@ -24,10 +24,13 @@ import (
 )
 
 func (c *CoreAPIClient) ChangePassword(user, pass string) error {
+	return c.ChangePasswordWithOld(user, "", pass)
+}
+
+func (c *CoreAPIClient) ChangePasswordWithOld(user, oldPass, newPass string) error {
 	// Construct the URL
 	url := fmt.Sprintf("%s/api/v1/setting/passwd", c.BaseURL)
 
-	// Create the PUT request
 	req, err := http.NewRequest("POST", url, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
@@ -36,7 +39,10 @@ func (c *CoreAPIClient) ChangePassword(user, pass string) error {
 	// Set headers
 	req.Header.Set("x-token", c.Token)
 	req.Header.Set("x-user", user)
-	req.Header.Set("x-pass", pass)
+	req.Header.Set("x-pass", newPass)
+	if oldPass != "" {
+		req.Header.Set("x-old-pass", oldPass)
+	}
 	req.Header.Set("Content-Type", "application/json")
 
 	// Make the request

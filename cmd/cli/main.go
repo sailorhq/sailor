@@ -138,9 +138,11 @@ func loadConfig(overrideEnv string) (*command.CLIConfig, error) {
 
 	sailorRoot := filepath.Join(home, ".sailor")
 	if f, _ := os.Stat(sailorRoot); f == nil {
-		if err := os.Mkdir(sailorRoot, 0755); err != nil {
+		if err := os.Mkdir(sailorRoot, 0700); err != nil {
 			return nil, errors.New("error while loading sailor workspace")
 		}
+	} else {
+		_ = os.Chmod(sailorRoot, 0700)
 	}
 
 	var config command.CLIConfig
@@ -191,6 +193,9 @@ func loadConfig(overrideEnv string) (*command.CLIConfig, error) {
 
 	if config.Tokens == nil {
 		config.Tokens = make(map[string]string)
+	}
+	if config.TokenExpiry == nil {
+		config.TokenExpiry = make(map[string]string)
 	}
 	config.Token = config.Tokens[config.Env]
 

@@ -152,3 +152,31 @@ func TestIsResourceEncrypted(t *testing.T) {
 		})
 	}
 }
+
+func TestGetResource_SendsServerDecryptHeaderAndReadsDecryptedFlag(t *testing.T) {
+	var gotDecryptHeader string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotDecryptHeader = r.Header.Get("X-Sailor-Decrypt")
+		w.Header().Set("x-resource-version", "3")
+		w.Header().Set("x-resource-encrypted", "true")
+		w.Header().Set("x-resource-decrypted", "true")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"db_pass":"secret"}`))
+	}))
+	defer server.Close()
+
+	client := v1.CoreV1(server.URL, "slr_usr_test")
+	res, err := client.GetResource("payments", "checkout", "secrets")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotDecryptHeader != "server" {
+		t.Errorf("expected X-Sailor-Decrypt=server, got %q", gotDecryptHeader)
+	}
+	if !res.Encrypted || !res.Decrypted {
+		t.Errorf("expected Encrypted=true and Decrypted=true, got %+v", res)
+	}
+	if string(res.Data) != `{"db_pass":"secret"}` {
+		t.Errorf("unexpected data: %s", string(res.Data))
+	}
+}

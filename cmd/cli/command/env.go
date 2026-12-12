@@ -23,7 +23,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -130,7 +130,11 @@ func EnvCommand(cfg *CLIConfig) *cobra.Command {
 					status := ""
 					if tok := cfg.Tokens[e.Name]; tok != "" {
 						status = " (logged in"
-						if exp, ok := tokenExpiry(tok); ok {
+						if expStr := cfg.TokenExpiry[e.Name]; expStr != "" {
+							if exp, err := time.Parse(time.RFC3339, expStr); err == nil {
+								status += ", " + formatExpiry(exp)
+							}
+						} else if exp, ok := tokenExpiry(tok); ok {
 							status += ", " + formatExpiry(exp)
 						}
 						status += ")"
@@ -202,7 +206,7 @@ func updateManifest(manifest *v1.SailorManifest, basePath string) error {
 	return UpdateConfig(readCfg, basePath)
 }
 
-func updateToken(env, token string, basePath string) error {
+func updateToken(env, token, expiresAt, basePath string) error {
 	readCfg, _ := GetConfig(basePath)
 	if readCfg == nil {
 		readCfg = &CLIConfig{}
@@ -210,7 +214,15 @@ func updateToken(env, token string, basePath string) error {
 	if readCfg.Tokens == nil {
 		readCfg.Tokens = make(map[string]string)
 	}
+	if readCfg.TokenExpiry == nil {
+		readCfg.TokenExpiry = make(map[string]string)
+	}
 	readCfg.Tokens[env] = token
+	if expiresAt != "" {
+		readCfg.TokenExpiry[env] = expiresAt
+	} else {
+		delete(readCfg.TokenExpiry, env)
+	}
 	return UpdateConfig(readCfg, basePath)
 }
 
@@ -227,7 +239,7 @@ func updateEnv(env string, basePath string) error {
 }
 
 func GetConfig(basePath string) (*CLIConfig, error) {
-	configPath := path.Join(basePath, "config")
+	configPath := filepath.Join(basePath, "config")
 	b, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
@@ -241,12 +253,47 @@ func GetConfig(basePath string) (*CLIConfig, error) {
 	return &cliConfig, nil
 }
 
+// UpdateConfig atomically writes ~/.sailor/config with owner-only 0600
+// permissions, tightening any legacy 0755 config file in place.
 func UpdateConfig(config *CLIConfig, basePath string) error {
-	configPath := path.Join(basePath, "config")
+	if err := os.MkdirAll(basePath, 0700); err != nil {
+		return err
+	}
+	_ = os.Chmod(basePath, 0700)
 
 	b, err := json.Marshal(&config)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(configPath, b, 0755)
+
+	tmp, err := os.CreateTemp(basePath, ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	configPath := filepath.Join(basePath, "config")
+	if err := os.Rename(tmpPath, configPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return os.Chmod(configPath, 0600)
 }

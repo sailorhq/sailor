@@ -33,7 +33,8 @@ type KeyPair struct {
 
 type LoginResponse struct {
 	Token       string `json:"token"`
-	Fingerprint string `json:"fp"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
+	Fingerprint string `json:"fp,omitempty"`
 }
 
 func (c *CoreAPIClient) LoginBasic(user, pass string) (*LoginResponse, error) {

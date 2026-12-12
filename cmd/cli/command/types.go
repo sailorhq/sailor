@@ -41,6 +41,10 @@ type CLIConfig struct {
 	// already logged into that environment before.
 	Tokens map[string]string `json:"tokens"`
 
+	// TokenExpiry maps environment name -> RFC3339 expiry timestamp returned
+	// by the server for opaque session tokens.
+	TokenExpiry map[string]string `json:"token_expiry,omitempty"`
+
 	// Token is the resolved token for the CURRENT Env - a runtime
 	// convenience derived from Tokens[Env] in main.loadConfig, not itself
 	// persisted.

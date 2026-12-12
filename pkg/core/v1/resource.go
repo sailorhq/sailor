@@ -94,6 +94,10 @@ type ResourceData struct {
 	// this, since a client fetching content needs to know how to interpret
 	// it with the same auth footprint as reading the content itself.
 	Encrypted bool `json:"-"`
+	// Decrypted is true when the server already decrypted an encrypted
+	// resource server-side (x-resource-decrypted: true) and returned plaintext
+	// JSON directly.
+	Decrypted bool `json:"-"`
 }
 
 // CreateResource creates a resource inside sailor instance
@@ -185,6 +189,7 @@ func (c *CoreAPIClient) GetResource(ns, app, name string) (*ResourceData, error)
 	// Set headers
 	req.Header.Set("x-token", c.Token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Sailor-Decrypt", "server")
 
 	// Make the request
 	resp, err := c.Client.Do(req)
@@ -215,6 +220,7 @@ func (c *CoreAPIClient) GetResource(ns, app, name string) (*ResourceData, error)
 		Version:   version,
 		Data:      b,
 		Encrypted: resp.Header.Get("x-resource-encrypted") == "true",
+		Decrypted: resp.Header.Get("x-resource-decrypted") == "true",
 	}, nil
 }
 

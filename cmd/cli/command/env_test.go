@@ -18,6 +18,8 @@ package command
 import (
 	"encoding/base64"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -99,5 +101,48 @@ func TestFormatExpiry(t *testing.T) {
 			}
 			t.Errorf("formatExpiry(now%+v) = %q, want one of %v", c.offset, got, c.wantAny)
 		})
+	}
+}
+
+func TestUpdateConfig_Writes0600AndTightensLegacy0755(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".sailor")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	cfgPath := filepath.Join(dir, "config")
+	if err := os.WriteFile(cfgPath, []byte(`{"env":"local"}`), 0755); err != nil {
+		t.Fatalf("seed legacy config: %v", err)
+	}
+
+	exp := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	if err := updateToken("prod", "slr_usr_secret", exp, dir); err != nil {
+		t.Fatalf("updateToken: %v", err)
+	}
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0700 {
+		t.Errorf("expected dir mode 0700, got %#o", got)
+	}
+
+	fileInfo, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("stat config: %v", err)
+	}
+	if got := fileInfo.Mode().Perm(); got != 0600 {
+		t.Errorf("expected config mode 0600, got %#o", got)
+	}
+
+	loaded, err := GetConfig(dir)
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if loaded.Tokens["prod"] != "slr_usr_secret" {
+		t.Errorf("unexpected token: %q", loaded.Tokens["prod"])
+	}
+	if loaded.TokenExpiry["prod"] != exp {
+		t.Errorf("unexpected expiry: %q", loaded.TokenExpiry["prod"])
 	}
 }
