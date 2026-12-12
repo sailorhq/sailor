@@ -571,19 +571,17 @@ func (t *pgTx) ListGatekeeperHistory(
 func (t *pgTx) PutUser(u store.User) error {
 	_, err := t.tx.Exec(t.ctx, `
 		INSERT INTO sailor_user
-			(email, username, password_hash, permissions, roles, allowed_apps, token, fingerprint)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			(email, username, password_argon2, password_hash, permissions, roles, allowed_apps)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		ON CONFLICT (email) DO UPDATE SET
 			username = EXCLUDED.username,
+			password_argon2 = EXCLUDED.password_argon2,
 			password_hash = EXCLUDED.password_hash,
 			permissions = EXCLUDED.permissions,
 			roles = EXCLUDED.roles,
-			allowed_apps = EXCLUDED.allowed_apps,
-			token = EXCLUDED.token,
-			fingerprint = EXCLUDED.fingerprint`,
-		u.Email, u.Username, u.PasswordHash[:],
-		nonNil(u.Permissions), nonNil(u.Roles), nonNil(u.AllowedApps),
-		u.Token, u.Fingerprint)
+			allowed_apps = EXCLUDED.allowed_apps`,
+		u.Email, u.Username, u.PasswordArgon2, u.PasswordHash[:],
+		nonNil(u.Permissions), nonNil(u.Roles), nonNil(u.AllowedApps))
 	return err
 }
 
@@ -593,10 +591,9 @@ func (t *pgTx) GetUser(email string) (store.User, error) {
 		hash []byte
 	)
 	err := t.tx.QueryRow(t.ctx, `
-		SELECT email, username, password_hash, permissions, roles, allowed_apps, token, fingerprint
+		SELECT email, username, password_argon2, password_hash, permissions, roles, allowed_apps
 		FROM sailor_user WHERE email = $1`, email).
-		Scan(&u.Email, &u.Username, &hash, &u.Permissions, &u.Roles, &u.AllowedApps,
-			&u.Token, &u.Fingerprint)
+		Scan(&u.Email, &u.Username, &u.PasswordArgon2, &hash, &u.Permissions, &u.Roles, &u.AllowedApps)
 	if err != nil {
 		return store.User{}, notFound(err, "user %q", email)
 	}
@@ -621,8 +618,8 @@ func (t *pgTx) GetSettings() (store.InstanceSettings, error) {
 		raw []byte
 	)
 	err := t.tx.QueryRow(t.ctx,
-		`SELECT access_key, secret_key, token_key, host_url, raw FROM instance_settings`).
-		Scan(&s.AccessKey, &s.SecretKey, &s.TokenKey, &s.HostURL, &raw)
+		`SELECT instance_id, key_canary, host_url, raw FROM instance_settings`).
+		Scan(&s.InstanceID, &s.KeyCanary, &s.HostURL, &raw)
 	if err != nil {
 		return store.InstanceSettings{}, notFound(err, "instance settings")
 	}
@@ -642,15 +639,14 @@ func (t *pgTx) PutSettings(s store.InstanceSettings) error {
 	}
 
 	_, err = t.tx.Exec(t.ctx, `
-		INSERT INTO instance_settings (only_row, access_key, secret_key, token_key, host_url, raw)
-		VALUES (true, $1, $2, $3, $4, $5)
+		INSERT INTO instance_settings (only_row, instance_id, key_canary, host_url, raw)
+		VALUES (true, $1, $2, $3, $4)
 		ON CONFLICT (only_row) DO UPDATE SET
-			access_key = EXCLUDED.access_key,
-			secret_key = EXCLUDED.secret_key,
-			token_key  = EXCLUDED.token_key,
-			host_url   = EXCLUDED.host_url,
-			raw        = EXCLUDED.raw`,
-		s.AccessKey, s.SecretKey, s.TokenKey, s.HostURL, raw)
+			instance_id = EXCLUDED.instance_id,
+			key_canary  = EXCLUDED.key_canary,
+			host_url    = EXCLUDED.host_url,
+			raw         = EXCLUDED.raw`,
+		s.InstanceID, s.KeyCanary, s.HostURL, raw)
 	return err
 }
 
@@ -732,14 +728,14 @@ func (t *pgTx) PutAppToken(key store.ProjectKey, tok store.AppToken) error {
 	}
 
 	_, err = t.tx.Exec(t.ctx, `
-		INSERT INTO app_token (id, project_id, note, created_at, expires_at, revoked, signed)
+		INSERT INTO app_token (id, project_id, token_hash, note, created_at, expires_at, revoked)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		ON CONFLICT (id) DO UPDATE SET
+			token_hash = EXCLUDED.token_hash,
 			note = EXCLUDED.note,
 			expires_at = EXCLUDED.expires_at,
-			revoked = EXCLUDED.revoked,
-			signed = EXCLUDED.signed`,
-		tok.ID, pid, tok.Note, tok.CreatedAt, tok.ExpiresAt, tok.Revoked, tok.Signed)
+			revoked = EXCLUDED.revoked`,
+		tok.ID, pid, tok.TokenHash, tok.Note, tok.CreatedAt, tok.ExpiresAt, tok.Revoked)
 	return err
 }
 
@@ -751,9 +747,9 @@ func (t *pgTx) GetAppToken(key store.ProjectKey, id string) (store.AppToken, err
 
 	var tok store.AppToken
 	err = t.tx.QueryRow(t.ctx, `
-		SELECT id, note, created_at, expires_at, revoked, signed
+		SELECT id, token_hash, note, created_at, expires_at, revoked
 		FROM app_token WHERE project_id = $1 AND id = $2`, pid, id).
-		Scan(&tok.ID, &tok.Note, &tok.CreatedAt, &tok.ExpiresAt, &tok.Revoked, &tok.Signed)
+		Scan(&tok.ID, &tok.TokenHash, &tok.Note, &tok.CreatedAt, &tok.ExpiresAt, &tok.Revoked)
 	if err != nil {
 		return store.AppToken{}, notFound(err, "app token %q in %q", id, key)
 	}
@@ -766,11 +762,8 @@ func (t *pgTx) ListAppTokens(key store.ProjectKey) ([]store.AppToken, error) {
 		return nil, err
 	}
 
-	// Newest first. created_at alone is not a total order — two tokens minted
-	// in the same instant would sort arbitrarily — so id breaks the tie and
-	// keeps the response stable.
 	rows, err := t.tx.Query(t.ctx, `
-		SELECT id, note, created_at, expires_at, revoked, signed
+		SELECT id, token_hash, note, created_at, expires_at, revoked
 		FROM app_token WHERE project_id = $1
 		ORDER BY created_at DESC, id DESC`, pid)
 	if err != nil {
@@ -781,11 +774,87 @@ func (t *pgTx) ListAppTokens(key store.ProjectKey) ([]store.AppToken, error) {
 	out := []store.AppToken{}
 	for rows.Next() {
 		var tok store.AppToken
-		if err := rows.Scan(&tok.ID, &tok.Note, &tok.CreatedAt,
-			&tok.ExpiresAt, &tok.Revoked, &tok.Signed); err != nil {
+		if err := rows.Scan(&tok.ID, &tok.TokenHash, &tok.Note, &tok.CreatedAt,
+			&tok.ExpiresAt, &tok.Revoked); err != nil {
 			return nil, err
 		}
 		out = append(out, tok)
 	}
 	return out, rows.Err()
+}
+
+// --- opaque auth tokens ---
+
+func (t *pgTx) PutAuthToken(tok store.AuthToken) error {
+	if tok.CreatedAt.IsZero() {
+		tok.CreatedAt = time.Now().UTC()
+	}
+	_, err := t.tx.Exec(t.ctx, `
+		INSERT INTO auth_token (id, token_hash, kind, user_email, project_key, note, created_at, expires_at, revoked)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (id) DO UPDATE SET
+			token_hash = EXCLUDED.token_hash,
+			note = EXCLUDED.note,
+			expires_at = EXCLUDED.expires_at,
+			revoked = EXCLUDED.revoked`,
+		tok.ID, tok.TokenHash, string(tok.Kind), tok.UserEmail, string(tok.ProjectKey),
+		tok.Note, tok.CreatedAt, tok.ExpiresAt, tok.Revoked)
+	if isUniqueViolation(err) {
+		return fmt.Errorf("%w: auth token hash already exists", store.ErrAlreadyExists)
+	}
+	return err
+}
+
+func (t *pgTx) GetAuthTokenByHash(tokenHash string) (store.AuthToken, error) {
+	var (
+		tok  store.AuthToken
+		kind string
+		pk   string
+	)
+	err := t.tx.QueryRow(t.ctx, `
+		SELECT id, token_hash, kind, user_email, project_key, note, created_at, expires_at, revoked
+		FROM auth_token WHERE token_hash = $1`, tokenHash).
+		Scan(&tok.ID, &tok.TokenHash, &kind, &tok.UserEmail, &pk, &tok.Note, &tok.CreatedAt, &tok.ExpiresAt, &tok.Revoked)
+	if err != nil {
+		return store.AuthToken{}, notFound(err, "auth token")
+	}
+	tok.Kind = store.AuthTokenKind(kind)
+	tok.ProjectKey = store.ProjectKey(pk)
+	return tok, nil
+}
+
+func (t *pgTx) RevokeAuthToken(id string) error {
+	tag, err := t.tx.Exec(t.ctx, `UPDATE auth_token SET revoked = true WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: auth token %q", store.ErrNotFound, id)
+	}
+	return nil
+}
+
+func (t *pgTx) RevokeUserTokens(email string) error {
+	_, err := t.tx.Exec(t.ctx, `UPDATE auth_token SET revoked = true WHERE kind = 'user' AND user_email = $1`, email)
+	return err
+}
+
+func (t *pgTx) UpdateReleaseContent(
+	key store.ProjectKey, resource string, version uint32, content []byte, diff string,
+) error {
+	rid, err := t.resourceID(key, resource)
+	if err != nil {
+		return err
+	}
+	tag, err := t.tx.Exec(t.ctx, `
+		UPDATE resource_version SET content = $1, content_digest = $2, diff = $3
+		WHERE resource_id = $4 AND version = $5`,
+		content, store.Digest(content), diff, rid, int32(version))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: %q version %d", store.ErrNotFound, resource, version)
+	}
+	return nil
 }

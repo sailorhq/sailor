@@ -57,6 +57,7 @@ const (
 	collSettings          = "instance_settings"
 	collAudit             = "audit_event"
 	collAppTokens         = "app_token"
+	collAuthTokens        = "auth_token"
 	collPublishIntents    = "publish_intent"
 	collPublishDispatches = "publish_dispatch"
 	collPublishTargets    = "publish_target"

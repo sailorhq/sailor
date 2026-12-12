@@ -27,24 +27,21 @@ import (
 // doc comment calls out Go's own JSON marshaling as doing); converting to a
 // slice explicitly here sidesteps that and stores real BSON binary.
 type userDoc struct {
-	ID           string   `bson:"_id"` // email
-	Username     string   `bson:"username"`
-	PasswordHash []byte   `bson:"password_hash"`
-	Permissions  []string `bson:"permissions"`
-	Roles        []string `bson:"roles"`
-	AllowedApps  []string `bson:"allowed_apps"`
-	Token        string   `bson:"token"`
-	Fingerprint  string   `bson:"fingerprint"`
+	ID             string   `bson:"_id"` // email
+	Username       string   `bson:"username"`
+	PasswordArgon2 string   `bson:"password_argon2"`
+	PasswordHash   []byte   `bson:"password_hash"`
+	Permissions    []string `bson:"permissions"`
+	Roles          []string `bson:"roles"`
+	AllowedApps    []string `bson:"allowed_apps"`
 }
 
-// PutUser is a full upsert by email -- every field is replaced on conflict
-// except the id (email) itself, mirroring pgstore's
-// ON CONFLICT (email) DO UPDATE SET <every other column>.
 func (t *mongoTx) PutUser(u store.User) error {
 	doc := userDoc{
-		ID: u.Email, Username: u.Username, PasswordHash: append([]byte(nil), u.PasswordHash[:]...),
-		Permissions: nonNil(u.Permissions), Roles: nonNil(u.Roles), AllowedApps: nonNil(u.AllowedApps),
-		Token: u.Token, Fingerprint: u.Fingerprint,
+		ID: u.Email, Username: u.Username,
+		PasswordArgon2: u.PasswordArgon2,
+		PasswordHash:   append([]byte(nil), u.PasswordHash[:]...),
+		Permissions:    nonNil(u.Permissions), Roles: nonNil(u.Roles), AllowedApps: nonNil(u.AllowedApps),
 	}
 	_, err := t.coll(collUsers).ReplaceOne(t.ctx,
 		bson.D{{Key: "_id", Value: u.Email}}, doc, options.Replace().SetUpsert(true))
@@ -58,8 +55,8 @@ func (t *mongoTx) GetUser(email string) (store.User, error) {
 		return store.User{}, notFound(err, "user %q", email)
 	}
 	u := store.User{
-		Email: doc.ID, Username: doc.Username, Permissions: doc.Permissions,
-		Roles: doc.Roles, AllowedApps: doc.AllowedApps, Token: doc.Token, Fingerprint: doc.Fingerprint,
+		Email: doc.ID, Username: doc.Username, PasswordArgon2: doc.PasswordArgon2,
+		Permissions: doc.Permissions, Roles: doc.Roles, AllowedApps: doc.AllowedApps,
 	}
 	copy(u.PasswordHash[:], doc.PasswordHash)
 	return u, nil

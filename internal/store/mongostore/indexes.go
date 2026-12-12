@@ -65,6 +65,13 @@ func Migrate(ctx context.Context, db *mongo.Database) error {
 		{collAppTokens, mongo.IndexModel{
 			Keys: bson.D{{Key: "project_key", Value: 1}, {Key: "created_at", Value: -1}, {Key: "_id", Value: -1}},
 		}},
+		{collAuthTokens, mongo.IndexModel{
+			Keys:    bson.D{{Key: "token_hash", Value: 1}},
+			Options: options.Index().SetUnique(true),
+		}},
+		{collAuthTokens, mongo.IndexModel{
+			Keys: bson.D{{Key: "user_email", Value: 1}, {Key: "revoked", Value: 1}},
+		}},
 		{collPublishIntents, mongo.IndexModel{
 			Keys: bson.D{{Key: "project_key", Value: 1}},
 		}},

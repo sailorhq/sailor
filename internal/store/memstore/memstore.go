@@ -87,9 +87,10 @@ func consumerSightingKey(resource, consumer string) string {
 }
 
 type state struct {
-	projects map[store.ProjectKey]*projectState
-	users    map[string]store.User
-	settings *store.InstanceSettings
+	projects   map[store.ProjectKey]*projectState
+	users      map[string]store.User
+	authTokens map[string]store.AuthToken // keyed by ID
+	settings   *store.InstanceSettings
 	// audit is append-only and oldest-first; reversed on read. v0 keyed it by
 	// a second-granularity timestamp and lost same-second events.
 	audit []store.AuditEvent
@@ -97,8 +98,9 @@ type state struct {
 
 func newState() *state {
 	return &state{
-		projects: map[store.ProjectKey]*projectState{},
-		users:    map[string]store.User{},
+		projects:   map[store.ProjectKey]*projectState{},
+		users:      map[string]store.User{},
+		authTokens: map[string]store.AuthToken{},
 	}
 }
 
@@ -114,6 +116,9 @@ func (s *state) clone() *state {
 		cp.Permissions = append([]string(nil), u.Permissions...)
 		cp.AllowedApps = append([]string(nil), u.AllowedApps...)
 		out.users[email] = cp
+	}
+	for id, tok := range s.authTokens {
+		out.authTokens[id] = tok
 	}
 	if s.settings != nil {
 		cp := *s.settings
@@ -597,6 +602,66 @@ func (t *memTx) ListAppTokens(key store.ProjectKey) ([]store.AppToken, error) {
 		return out[i].ID > out[j].ID
 	})
 	return out, nil
+}
+
+func (t *memTx) PutAuthToken(tok store.AuthToken) error {
+	if tok.CreatedAt.IsZero() {
+		tok.CreatedAt = time.Now().UTC()
+	}
+	for id, existing := range t.state.authTokens {
+		if existing.TokenHash == tok.TokenHash && id != tok.ID {
+			return fmt.Errorf("%w: auth token hash already exists", store.ErrAlreadyExists)
+		}
+	}
+	t.state.authTokens[tok.ID] = tok
+	return nil
+}
+
+func (t *memTx) GetAuthTokenByHash(tokenHash string) (store.AuthToken, error) {
+	for _, tok := range t.state.authTokens {
+		if tok.TokenHash == tokenHash {
+			return tok, nil
+		}
+	}
+	return store.AuthToken{}, fmt.Errorf("%w: auth token", store.ErrNotFound)
+}
+
+func (t *memTx) RevokeAuthToken(id string) error {
+	tok, ok := t.state.authTokens[id]
+	if !ok {
+		return fmt.Errorf("%w: auth token %q", store.ErrNotFound, id)
+	}
+	tok.Revoked = true
+	t.state.authTokens[id] = tok
+	return nil
+}
+
+func (t *memTx) RevokeUserTokens(email string) error {
+	for id, tok := range t.state.authTokens {
+		if tok.Kind == store.AuthTokenUser && tok.UserEmail == email {
+			tok.Revoked = true
+			t.state.authTokens[id] = tok
+		}
+	}
+	return nil
+}
+
+func (t *memTx) UpdateReleaseContent(
+	key store.ProjectKey, resource string, version uint32, content []byte, diff string,
+) error {
+	rs, err := t.resource(key, resource)
+	if err != nil {
+		return err
+	}
+	rel, ok := rs.releases[version]
+	if !ok {
+		return fmt.Errorf("%w: %q version %d", store.ErrNotFound, resource, version)
+	}
+	rel.Content = append([]byte(nil), content...)
+	rel.ContentDigest = store.Digest(rel.Content)
+	rel.Diff = diff
+	rs.releases[version] = rel
+	return nil
 }
 
 // --- users ---

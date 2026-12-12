@@ -213,28 +213,14 @@ type GatekeeperHistoryEntry struct {
 type User struct {
 	Email    string
 	Username string
-	// PasswordHash is a raw SHA-256 of the password.
-	//
-	// Unsalted and single-round, which is weak, and it is carried as
-	// [32]byte because that is what v0 persists AND what it serves from
-	// GET /auth/user/{user} — Go marshals the array as 32 JSON integers.
-	// Reproduced to match the recording; retiring it is a registered
-	// divergence, not a silent fix.
+	// PasswordArgon2 is the PHC-formatted Argon2id verifier for Ideal v1.
+	PasswordArgon2 string
+	// PasswordHash holds legacy unsalted SHA-256 bytes only for migrated users
+	// awaiting transparent first-login upgrade to PasswordArgon2.
 	PasswordHash [32]byte
 	Permissions  []string
 	Roles        []string
 	AllowedApps  []string
-
-	// Token and Fingerprint stash an OIDC login between the provider
-	// callback and the client's pickup call, which clears them.
-	//
-	// They are persisted on the user record, and v0 serves that record whole
-	// from GET /auth/user/{user} — so during the window between callback and
-	// pickup, reading a user hands out a LIVE SESSION TOKEN for that
-	// identity. Worse than the password hash beside it, and reproduced for
-	// the same reason.
-	Token       string
-	Fingerprint string
 }
 
 // AuditEvent records one mutating action.
@@ -248,30 +234,49 @@ type AuditEvent struct {
 }
 
 // InstanceSettings is the instance-wide configuration record.
+// Cryptographic root keys (SAILOR_MASTER_KEY) are never stored in the database;
+// KeyCanary stores an HMAC fingerprint so boot fails fast on key mismatch.
 type InstanceSettings struct {
-	AccessKey string
-	SecretKey string
-	TokenKey  string
-	HostURL   string
-	// Raw holds the blocks v1 does not interpret yet (oidc, s3, rxs,
-	// console, manifest), preserved verbatim so GET /setting reproduces v0's
-	// body without this package having to model every one of them.
+	InstanceID string
+	KeyCanary  string
+	HostURL    string
+	// Raw holds the blocks v1 carries as untyped JSON (oidc, s3, rxs, console,
+	// manifest). Sensitive third-party fields (oidc.client_secret, s3.secretKey)
+	// are sealed with vault.SealScoped before persistence.
 	Raw map[string]any
 }
 
-// AppToken is a project-scoped, revocable credential.
-//
-// Signed is the JWT itself. v0 stores it and hands it back from the LIST
-// endpoint as well as at creation, contradicting both clients' "shown once"
-// wording — reproduced here because it is the contract.
+// AuthTokenKind distinguishes human session tokens from project-scoped app tokens.
+type AuthTokenKind string
+
+const (
+	AuthTokenUser AuthTokenKind = "user"
+	AuthTokenApp  AuthTokenKind = "app"
+)
+
+// AuthToken is a hashed opaque bearer token stored in the auth_token table/collection.
+// Only SHA-256(rawToken) is persisted; raw tokens are returned once at creation.
+type AuthToken struct {
+	ID         string
+	TokenHash  string
+	Kind       AuthTokenKind
+	UserEmail  string
+	ProjectKey ProjectKey
+	Note       string
+	CreatedAt  time.Time
+	ExpiresAt  time.Time
+	Revoked    bool
+}
+
+// AppToken is a project-scoped, revocable credential's metadata record.
+// Raw token strings are never stored or returned on list endpoints.
 type AppToken struct {
-	// ID is the JWT's jti claim and the revocation key.
 	ID        string
+	TokenHash string
 	Note      string
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	Revoked   bool
-	Signed    string
 }
 
 // DeploymentHistoryEntry records one activation of a version.
@@ -642,6 +647,24 @@ type Tx interface {
 	// ListDriftEvents returns up to n of a resource's most recent drift
 	// events, newest first.
 	ListDriftEvents(key ProjectKey, resource string, n int) ([]DriftEvent, error)
+
+	// --- opaque auth tokens & release re-sealing ---
+
+	// PutAuthToken upserts an opaque token record keyed by ID (with unique TokenHash).
+	PutAuthToken(tok AuthToken) error
+
+	// GetAuthTokenByHash looks up a bearer token by its hex SHA-256 hash.
+	GetAuthTokenByHash(tokenHash string) (AuthToken, error)
+
+	// RevokeAuthToken marks the token with the given ID revoked.
+	RevokeAuthToken(id string) error
+
+	// RevokeUserTokens marks all active user tokens for email revoked.
+	RevokeUserTokens(email string) error
+
+	// UpdateReleaseContent replaces an existing release's Content, ContentDigest,
+	// and Diff in place (used during cryptographic key migration).
+	UpdateReleaseContent(key ProjectKey, resource string, version uint32, content []byte, diff string) error
 }
 
 // ValidateSyncStateInvariant reports whether state is a value Derive could

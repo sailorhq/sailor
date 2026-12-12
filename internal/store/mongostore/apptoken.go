@@ -24,13 +24,13 @@ import (
 )
 
 type appTokenDoc struct {
-	ID         string    `bson:"_id"` // the JWT jti, the revocation key
+	ID         string    `bson:"_id"`
 	ProjectKey string    `bson:"project_key"`
+	TokenHash  string    `bson:"token_hash"`
 	Note       string    `bson:"note"`
 	CreatedAt  time.Time `bson:"created_at"`
 	ExpiresAt  time.Time `bson:"expires_at"`
 	Revoked    bool      `bson:"revoked"`
-	Signed     string    `bson:"signed"`
 }
 
 // PutAppToken upserts by ID. project_key and created_at are only ever set on
@@ -49,10 +49,10 @@ func (t *mongoTx) PutAppToken(key store.ProjectKey, tok store.AppToken) error {
 		bson.D{{Key: "_id", Value: tok.ID}},
 		bson.D{
 			{Key: "$set", Value: bson.D{
+				{Key: "token_hash", Value: tok.TokenHash},
 				{Key: "note", Value: tok.Note},
 				{Key: "expires_at", Value: tok.ExpiresAt},
 				{Key: "revoked", Value: tok.Revoked},
-				{Key: "signed", Value: tok.Signed},
 			}},
 			{Key: "$setOnInsert", Value: bson.D{
 				{Key: "project_key", Value: string(key)},
@@ -75,8 +75,8 @@ func (t *mongoTx) GetAppToken(key store.ProjectKey, id string) (store.AppToken, 
 		return store.AppToken{}, notFound(err, "app token %q in %q", id, key)
 	}
 	return store.AppToken{
-		ID: doc.ID, Note: doc.Note, CreatedAt: doc.CreatedAt, ExpiresAt: doc.ExpiresAt,
-		Revoked: doc.Revoked, Signed: doc.Signed,
+		ID: doc.ID, TokenHash: doc.TokenHash, Note: doc.Note, CreatedAt: doc.CreatedAt, ExpiresAt: doc.ExpiresAt,
+		Revoked: doc.Revoked,
 	}, nil
 }
 
@@ -99,8 +99,8 @@ func (t *mongoTx) ListAppTokens(key store.ProjectKey) ([]store.AppToken, error) 
 			return nil, err
 		}
 		out = append(out, store.AppToken{
-			ID: doc.ID, Note: doc.Note, CreatedAt: doc.CreatedAt, ExpiresAt: doc.ExpiresAt,
-			Revoked: doc.Revoked, Signed: doc.Signed,
+			ID: doc.ID, TokenHash: doc.TokenHash, Note: doc.Note, CreatedAt: doc.CreatedAt, ExpiresAt: doc.ExpiresAt,
+			Revoked: doc.Revoked,
 		})
 	}
 	return out, cur.Err()

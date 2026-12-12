@@ -715,10 +715,10 @@ func testAppTokens(t *testing.T, newStore Factory) {
 		require.NoError(t, s.Begin(ctx, func(tx store.Tx) error {
 			return tx.PutAppToken(key(), store.AppToken{
 				ID:        id,
+				TokenHash: "hash-" + id,
 				Note:      note,
 				CreatedAt: at.Add(offset),
 				ExpiresAt: at.Add(offset).AddDate(1, 0, 0),
-				Signed:    "signed-" + id,
 			})
 		}))
 	}
@@ -730,8 +730,7 @@ func testAppTokens(t *testing.T, newStore Factory) {
 			return tx.GetAppToken(key(), "apptok-aaa")
 		})
 		assert.Equal(t, "first", got.Note)
-		assert.Equal(t, "signed-apptok-aaa", got.Signed,
-			"the signed token is stored, because v0 serves it from the list endpoint too")
+		assert.Equal(t, "hash-apptok-aaa", got.TokenHash)
 		assert.False(t, got.Revoked)
 	})
 
@@ -862,7 +861,7 @@ func testSettings(t *testing.T, newStore Factory) {
 
 	t.Run("put then get round-trips the raw blocks", func(t *testing.T) {
 		want := store.InstanceSettings{
-			AccessKey: "ak", SecretKey: "sk", TokenKey: "tk", HostURL: "sailor.example.com",
+			InstanceID: "inst-1", KeyCanary: "canary-abc", HostURL: "sailor.example.com",
 			Raw: map[string]any{"oidc": nil, "s3": map[string]any{"bucket": "b"}},
 		}
 		require.NoError(t, s.Begin(ctx, func(tx store.Tx) error { return tx.PutSettings(want) }))
@@ -870,10 +869,39 @@ func testSettings(t *testing.T, newStore Factory) {
 		got := read(t, s, func(tx store.Tx) (store.InstanceSettings, error) {
 			return tx.GetSettings()
 		})
-		assert.Equal(t, "ak", got.AccessKey)
+		assert.Equal(t, "inst-1", got.InstanceID)
+		assert.Equal(t, "canary-abc", got.KeyCanary)
 		assert.Equal(t, "sailor.example.com", got.HostURL)
-		assert.Equal(t, map[string]any{"bucket": "b"}, got.Raw["s3"],
-			"blocks v1 does not model are preserved verbatim so GET /setting reproduces v0")
+		assert.Equal(t, map[string]any{"bucket": "b"}, got.Raw["s3"])
+	})
+
+	t.Run("auth tokens put lookup and revoke", func(t *testing.T) {
+		at := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+		require.NoError(t, s.Begin(ctx, func(tx store.Tx) error {
+			return tx.PutAuthToken(store.AuthToken{
+				ID:        "utok-1",
+				TokenHash: "sha256-user-1",
+				Kind:      store.AuthTokenUser,
+				UserEmail: "dev@sailor.local",
+				CreatedAt: at,
+				ExpiresAt: at.Add(24 * time.Hour),
+			})
+		}))
+		got := read(t, s, func(tx store.Tx) (store.AuthToken, error) {
+			return tx.GetAuthTokenByHash("sha256-user-1")
+		})
+		assert.Equal(t, "utok-1", got.ID)
+		assert.Equal(t, store.AuthTokenUser, got.Kind)
+		assert.Equal(t, "dev@sailor.local", got.UserEmail)
+		assert.False(t, got.Revoked)
+
+		require.NoError(t, s.Begin(ctx, func(tx store.Tx) error {
+			return tx.RevokeUserTokens("dev@sailor.local")
+		}))
+		revoked := read(t, s, func(tx store.Tx) (store.AuthToken, error) {
+			return tx.GetAuthTokenByHash("sha256-user-1")
+		})
+		assert.True(t, revoked.Revoked)
 	})
 }
 

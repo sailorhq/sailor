@@ -103,48 +103,51 @@ CREATE INDEX IF NOT EXISTS gatekeeper_history_lookup
     ON gatekeeper_history (resource_id, id);
 
 CREATE TABLE IF NOT EXISTS app_token (
-    -- The JWT's jti, and the revocation key.
     id         text PRIMARY KEY,
     project_id bigint NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    token_hash text NOT NULL DEFAULT '',
     note       text NOT NULL DEFAULT '',
     created_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
-    -- Revocation is an UPDATE, never a DELETE: the record survives for audit
-    -- and a presented token stays distinguishable from one that never
-    -- existed.
-    revoked    boolean NOT NULL DEFAULT false,
-    signed     text NOT NULL
+    revoked    boolean NOT NULL DEFAULT false
 );
 
 CREATE INDEX IF NOT EXISTS app_token_by_project
     ON app_token (project_id, created_at DESC, id DESC);
 
+CREATE TABLE IF NOT EXISTS auth_token (
+    id          text PRIMARY KEY,
+    token_hash  text NOT NULL UNIQUE,
+    kind        text NOT NULL CHECK (kind IN ('user', 'app')),
+    user_email  text NOT NULL DEFAULT '',
+    project_key text NOT NULL DEFAULT '',
+    note        text NOT NULL DEFAULT '',
+    created_at  timestamptz NOT NULL,
+    expires_at  timestamptz NOT NULL,
+    revoked     boolean NOT NULL DEFAULT false
+);
+
+CREATE INDEX IF NOT EXISTS auth_token_by_user
+    ON auth_token (user_email, revoked);
+
 CREATE TABLE IF NOT EXISTS sailor_user (
-    email         text PRIMARY KEY,
-    username      text NOT NULL DEFAULT '',
-    -- Raw SHA-256. Unsalted and single-round, carried as-is because v0
-    -- persists and SERVES it; replacing it is a registered divergence.
-    password_hash bytea NOT NULL,
-    permissions   text[] NOT NULL DEFAULT '{}',
-    roles         text[] NOT NULL DEFAULT '{}',
-    allowed_apps  text[] NOT NULL DEFAULT '{}',
-    -- An OIDC login stashed between the provider callback and the client's
-    -- pickup, which clears it.
-    token         text NOT NULL DEFAULT '',
-    fingerprint   text NOT NULL DEFAULT ''
+    email           text PRIMARY KEY,
+    username        text NOT NULL DEFAULT '',
+    password_argon2 text NOT NULL DEFAULT '',
+    password_hash   bytea NOT NULL DEFAULT '\x'::bytea,
+    permissions     text[] NOT NULL DEFAULT '{}',
+    roles           text[] NOT NULL DEFAULT '{}',
+    allowed_apps    text[] NOT NULL DEFAULT '{}'
 );
 
 -- Singleton: the CHECK plus the boolean primary key makes a second row
 -- impossible, so "the settings" is never ambiguous.
 CREATE TABLE IF NOT EXISTS instance_settings (
-    only_row   boolean PRIMARY KEY DEFAULT true CHECK (only_row),
-    access_key text  NOT NULL DEFAULT '',
-    secret_key text  NOT NULL DEFAULT '',
-    token_key  text  NOT NULL DEFAULT '',
-    host_url   text  NOT NULL DEFAULT '',
-    -- Blocks v1 does not model (oidc, s3, rxs, console, manifest), preserved
-    -- verbatim so GET /setting reproduces v0's body exactly.
-    raw        jsonb NOT NULL DEFAULT '{}'
+    only_row    boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+    instance_id text  NOT NULL DEFAULT '',
+    key_canary  text  NOT NULL DEFAULT '',
+    host_url    text  NOT NULL DEFAULT '',
+    raw         jsonb NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS audit_event (

@@ -26,12 +26,11 @@ import (
 // fixed, well-known _id that every read/write agrees on, so "the settings"
 // is never ambiguous.
 type settingsDoc struct {
-	ID        string         `bson:"_id"`
-	AccessKey string         `bson:"access_key"`
-	SecretKey string         `bson:"secret_key"`
-	TokenKey  string         `bson:"token_key"`
-	HostURL   string         `bson:"host_url"`
-	Raw       map[string]any `bson:"raw"`
+	ID         string         `bson:"_id"`
+	InstanceID string         `bson:"instance_id"`
+	KeyCanary  string         `bson:"key_canary"`
+	HostURL    string         `bson:"host_url"`
+	Raw        map[string]any `bson:"raw"`
 }
 
 func (t *mongoTx) GetSettings() (store.InstanceSettings, error) {
@@ -41,15 +40,15 @@ func (t *mongoTx) GetSettings() (store.InstanceSettings, error) {
 		return store.InstanceSettings{}, notFound(err, "instance settings")
 	}
 	return store.InstanceSettings{
-		AccessKey: doc.AccessKey, SecretKey: doc.SecretKey, TokenKey: doc.TokenKey,
+		InstanceID: doc.InstanceID, KeyCanary: doc.KeyCanary,
 		HostURL: doc.HostURL, Raw: nonNilMap(doc.Raw),
 	}, nil
 }
 
 func (t *mongoTx) PutSettings(s store.InstanceSettings) error {
 	doc := settingsDoc{
-		ID: settingsSingletonID, AccessKey: s.AccessKey, SecretKey: s.SecretKey,
-		TokenKey: s.TokenKey, HostURL: s.HostURL, Raw: nonNilMap(s.Raw),
+		ID: settingsSingletonID, InstanceID: s.InstanceID, KeyCanary: s.KeyCanary,
+		HostURL: s.HostURL, Raw: nonNilMap(s.Raw),
 	}
 	_, err := t.coll(collSettings).ReplaceOne(t.ctx,
 		bson.D{{Key: "_id", Value: settingsSingletonID}}, doc, options.Replace().SetUpsert(true))

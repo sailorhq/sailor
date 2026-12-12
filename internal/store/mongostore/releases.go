@@ -135,6 +135,30 @@ func (t *mongoTx) GetRelease(key store.ProjectKey, resource string, version uint
 	return releaseFromDoc(doc), nil
 }
 
+func (t *mongoTx) UpdateReleaseContent(
+	key store.ProjectKey, resource string, version uint32, content []byte, diff string,
+) error {
+	res, err := t.coll(collReleases).UpdateOne(t.ctx,
+		bson.D{
+			{Key: "project_key", Value: string(key)},
+			{Key: "resource", Value: resource},
+			{Key: "version", Value: version},
+		},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "content", Value: append([]byte(nil), content...)},
+			{Key: "content_digest", Value: store.Digest(content)},
+			{Key: "diff", Value: diff},
+		}}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return fmt.Errorf("%w: %q version %d", store.ErrNotFound, resource, version)
+	}
+	return nil
+}
+
 // ListReleases: highest version first -- a wire contract (GetDeploymentHandler
 // walks v0's bbolt cursor backwards, and the console renders the result
 // positionally), not incidental ordering.
