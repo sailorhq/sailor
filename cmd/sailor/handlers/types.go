@@ -255,7 +255,7 @@ func NewSailorCore() *SailorCore {
 	}
 
 	// load all plugs
-	sc.plugman.Load(ss.Rxs)
+	sc.plugman.LoadV0(ss.Rxs)
 
 	return &sc
 }
