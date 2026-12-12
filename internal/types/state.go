@@ -33,19 +33,33 @@ type SailorOpts struct {
 }
 
 type Deployment struct {
-	Description string `json:"description"`
-	Version     string `json:"version"`
-	Deployed    bool   `json:"deployed"`
-	Diff        string `json:"diff"`
-	CreatedAt   string `json:"created_at"`
-	CreatedBy   string `json:"created_by"`
-	Data        []byte `json:"data"`
+	Description  string `json:"description"`
+	Version      string `json:"version"`
+	Deployed     bool   `json:"deployed"`
+	Diff         string `json:"diff"`
+	CreatedAt    string `json:"created_at"`
+	CreatedBy    string `json:"created_by"`
+	Data         []byte `json:"data"`
+	IsRollback   bool   `json:"is_rollback,omitempty"`
+	RollbackFrom string `json:"rollback_from,omitempty"`
+	RollbackTo   string `json:"rollback_to,omitempty"`
 }
 
 type DeploymentHistory struct {
-	Version    string `json:"version"`
-	DeployedBy string `json:"deployed_by"`
-	DeployedAt string `json:"deployed_at"`
+	Version      string `json:"version"`
+	DeployedBy   string `json:"deployed_by"`
+	DeployedAt   string `json:"deployed_at"`
+	IsRollback   bool   `json:"is_rollback,omitempty"`
+	RollbackFrom string `json:"rollback_from,omitempty"`
+	RollbackTo   string `json:"rollback_to,omitempty"`
+}
+
+// GatekeeperScriptHistory records a Gatekeeper script that was previously
+// saved on a resource, before being overwritten by a newer one.
+type GatekeeperScriptHistory struct {
+	Script    string `json:"script"`
+	UpdatedBy string `json:"updated_by"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 type Secret struct {

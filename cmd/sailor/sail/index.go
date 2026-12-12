@@ -20,6 +20,12 @@ type Sail interface {
 	GetProjects() ([]types.Project, error)
 	GetCurrentDeployedVersion(projectKey, kind string) uint32
 	GetResourceKeys(projectKey string) ([]string, error)
+	// GetResourceEncryptedMap returns, for every resource key in a project,
+	// whether it's marked Encrypted - resource kind (config/secret/misc) no
+	// longer exists as a stored concept, so this is how a caller (the k8s
+	// admission webhook) that needs to shape a resource as a Kubernetes
+	// Secret vs. a generic mount finds out.
+	GetResourceEncryptedMap(projectKey string) (map[string]bool, error)
 	GetPinnedVersion(projectKey, kind, releaseVer string) (uint32, error)
 	BuildResource(
 		projectKey, resourceKey, versionKey string,
@@ -122,6 +128,38 @@ func (cs *CoreSail) GetResourceKeys(projectKey string) ([]string, error) {
 	}
 
 	return resourceKeys, nil
+}
+
+// GetResourceEncryptedMap returns a resourceKey -> Encrypted lookup for
+// every resource in a project.
+func (cs *CoreSail) GetResourceEncryptedMap(projectKey string) (map[string]bool, error) {
+	var (
+		projectDB *bolt.DB
+		exists    bool
+	)
+	if projectDB, exists = cs.ProjectMap[projectKey]; !exists {
+		return nil, errors.New("no such project")
+	}
+
+	encrypted := map[string]bool{}
+	err := projectDB.View(func(tx *bolt.Tx) error {
+		resourceBucket := tx.Bucket([]byte(constants.BUCKET_RESOURCE))
+		rbc := resourceBucket.Cursor()
+		for k, v := rbc.First(); k != nil; k, v = rbc.Next() {
+			var resource v1.SailorResource
+			if err := json.Unmarshal(v, &resource); err != nil {
+				return err
+			}
+			encrypted[string(k)] = resource.Encrypted
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return encrypted, nil
 }
 
 func (cs *CoreSail) GetPinnedVersion(projectKey, kind, releaseVer string) (uint32, error) {

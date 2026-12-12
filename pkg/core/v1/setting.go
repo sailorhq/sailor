@@ -131,19 +131,11 @@ func (c *CoreAPIClient) UpdateSailorSetting(ss SailorSetting, token string) erro
 	return nil
 }
 
-func (c *CoreAPIClient) GetResourceSetting(ns, app, kind, name, token string) (*ResourceSetting, error) {
-	// Construct the URL
-	var url string
-
-	switch kind {
-	case "config", "secret":
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/setting", c.BaseURL, ns, app, kind)
-	case "misc":
-		if name == "" {
-			return nil, errors.New("misc resource must have a name")
-		}
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/%s/setting", c.BaseURL, ns, app, kind, name)
+func (c *CoreAPIClient) GetResourceSetting(ns, app, name, token string) (*ResourceSetting, error) {
+	if name == "" {
+		return nil, errors.New("resource must have a name")
 	}
+	url := fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/setting", c.BaseURL, ns, app, name)
 
 	// Create the PUT request
 	req, err := http.NewRequest("GET", url, nil)
@@ -179,19 +171,11 @@ func (c *CoreAPIClient) GetResourceSetting(ns, app, kind, name, token string) (*
 	return &rs, nil
 }
 
-func (c *CoreAPIClient) UpdateResourceSetting(rs ResourceSetting, ns, app, kind, name, token string) error {
-	// Construct the URL
-	var url string
-
-	switch kind {
-	case "config", "secret":
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/setting", c.BaseURL, ns, app, kind)
-	case "misc":
-		if name == "" {
-			return errors.New("misc resource must have a name")
-		}
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/%s/setting", c.BaseURL, ns, app, kind, name)
+func (c *CoreAPIClient) UpdateResourceSetting(rs ResourceSetting, ns, app, name, token string) error {
+	if name == "" {
+		return errors.New("resource must have a name")
 	}
+	url := fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/setting", c.BaseURL, ns, app, name)
 
 	b, err := json.Marshal(&rs)
 	if err != nil {

@@ -37,9 +37,12 @@ import (
 )
 
 type CreateDeploymentRequest struct {
-	Description  string            `json:"desc"`
-	ConfigData   map[string]any    `json:"config_data"`
-	MiscData     string            `json:"misc_data"`
+	Description string `json:"desc"`
+	// Data is used when the target resource is not Encrypted - whatever
+	// string the resource's Lang expects (JSON, YAML, TOML, or opaque text).
+	Data string `json:"data"`
+	// SecretData is used when the target resource is Encrypted - a flat
+	// map of values, each individually envelope-encrypted before storage.
 	SecretData   map[string]string `json:"secret_data"`
 	LocalVersion int               `json:"local_version"`
 	PinVersion   string            `json:"pin_version"`
@@ -50,21 +53,9 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 
 	params := extractSailorParams(ctx)
 
-	if params.Ns == "" || params.App == "" || params.Kind == "" {
+	if params.Ns == "" || params.App == "" || params.ResourceName == "" {
 		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "namespace or app should not be empty"})
-		return
-	}
-
-	if params.Kind != KindConfig && params.Kind != KindSecret && params.Kind != KindMisc {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "unknown resource kind"})
-		return
-	}
-
-	if params.Kind == KindMisc && params.ResourceName == "" {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "missing resource name"})
+		enc.Encode(ResponseMessage{Message: "namespace, app, or resource name should not be empty"})
 		return
 	}
 
@@ -82,13 +73,7 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if params.Kind == KindMisc && deployment.MiscData == "" {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "cannot create deployment with empty string_data for kind misc"})
-		return
-	}
-
-	if len(deployment.ConfigData) == 0 && len(deployment.SecretData) == 0 && len(deployment.MiscData) == 0 {
+	if deployment.Data == "" && len(deployment.SecretData) == 0 {
 		ctx.SetStatusCode(http.StatusBadRequest)
 		enc.Encode(ResponseMessage{Message: "cannot create deployment with empty data"})
 		return
@@ -100,10 +85,11 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	resourceKey := params.Kind.ResourceKey(params.ResourceName)
+	resourceKey := params.ResourceName
 	differ := diffmod.New()
 
 	var version uint32 = 1
+	var warnings []string
 	claims := ctx.UserValue("__sailor_claims").(jwt.MapClaims)
 	err = sc.dbconns[params.ProjectKey].Update(func(tx *bolt.Tx) error {
 		resourceBucket := tx.Bucket([]byte(BUCKET_RESOURCE))
@@ -117,16 +103,59 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 			return err
 		}
 
-		// TODO :: make schema work for secrets as well
-		// if strict schema validation is enabled then we check it!
-		if len(resource.Schema) > 0 && params.Kind.IsConfig() {
-			if err := hasRuleForAllKeys(deployment.ConfigData, resource.Schema, "$root"); err != nil {
-				return err
+		if resource.Encrypted && len(deployment.SecretData) == 0 {
+			return &ValidationError{Msg: "cannot create deployment with empty secret_data for an encrypted resource"}
+		}
+		if !resource.Encrypted && deployment.Data == "" {
+			return &ValidationError{Msg: "cannot create deployment with empty data"}
+		}
+
+		if resource.Encrypted && !validateRBAC(claims, "permissions", []string{"create_encrypted"}) {
+			return &PermissionError{Msg: "insufficient permissions to create a deployment for an encrypted resource"}
+		}
+
+		lang := ""
+		if resource.Setting != nil {
+			lang = resource.Setting.Lang
+		}
+
+		// Enforced independent of whether a Gatekeeper script is attached -
+		// a resource that declares a structured Lang (json/yaml/toml) must
+		// actually contain content that parses as that format. A lang with
+		// no registered decoder (free text, or anything else opaque) has
+		// nothing to enforce and always passes.
+		if !resource.Encrypted {
+			if err := validateStructuredContent(lang, []byte(deployment.Data)); err != nil {
+				return &ValidationError{Msg: fmt.Sprintf("content is not valid %s: %s", normalizeLang(lang), err.Error())}
 			}
-			if errs := validateWithRules(deployment.ConfigData, resource.Schema); len(errs) > 0 {
-				// TODO :: we need to define a proper error struct with the validation
-				// `errs` as []string!
-				return errors.New(strings.Join(errs, ","))
+		}
+
+		if script := strings.TrimSpace(resource.GatekeeperScript); script != "" {
+			var rs map[string]any
+			if resource.Encrypted {
+				rs = make(map[string]any, len(deployment.SecretData))
+				for k, v := range deployment.SecretData {
+					rs[k] = v
+				}
+			} else {
+				rs = decodeForGatekeeper(lang, []byte(deployment.Data))
+			}
+
+			messages, err := runGatekeeper(script, rs)
+			if err != nil {
+				return &ValidationError{Msg: err.Error()}
+			}
+
+			var errMessages []string
+			for _, m := range messages {
+				if m.Severity == "warning" {
+					warnings = append(warnings, m.Message)
+					continue
+				}
+				errMessages = append(errMessages, m.Message)
+			}
+			if len(errMessages) > 0 {
+				return &ValidationError{Msg: strings.Join(errMessages, "; ")}
 			}
 		}
 
@@ -135,42 +164,36 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 			return errors.New("deployment not available, was the resource created?")
 		}
 
-		var resourceData = deployment.MiscData
-		if !params.Kind.IsMisc() {
-			var b []byte
-			switch params.Kind {
-			case KindConfig:
-				b, err = json.Marshal(&deployment.ConfigData)
-			case KindSecret:
-				kek, err := vault.DeriveKEK(sc.setting.SecretKey, []byte(sc.setting.AccessKey))
+		resourceData := deployment.Data
+		if resource.Encrypted {
+			kek, err := vault.DeriveKEK(sc.setting.SecretKey, []byte(sc.setting.AccessKey))
+			if err != nil {
+				return err
+			}
+
+			secrets := make(map[string]vault.SecretRecord, len(deployment.SecretData))
+			for sk, sv := range deployment.SecretData {
+				dek, err := vault.GenerateDEK()
 				if err != nil {
 					return err
 				}
 
-				var secrets = make(map[string]vault.SecretRecord, len(deployment.SecretData))
-				for sk, sv := range deployment.SecretData {
-					dek, err := vault.GenerateDEK()
-					if err != nil {
-						return err
-					}
-
-					encryptedSv, _, err := vault.EncryptWithDEK(sv, dek)
-					if err != nil {
-						return err
-					}
-					encDEK, err := vault.EncryptDEK(dek, kek)
-					if err != nil {
-						return err
-					}
-
-					secrets[sk] = vault.SecretRecord{
-						EncryptedSecret: encryptedSv,
-						EncryptedDEK:    encDEK,
-					}
+				encryptedSv, _, err := vault.EncryptWithDEK(sv, dek)
+				if err != nil {
+					return err
+				}
+				encDEK, err := vault.EncryptDEK(dek, kek)
+				if err != nil {
+					return err
 				}
 
-				b, err = json.Marshal(&secrets)
+				secrets[sk] = vault.SecretRecord{
+					EncryptedSecret: encryptedSv,
+					EncryptedDEK:    encDEK,
+				}
 			}
+
+			b, err := json.Marshal(&secrets)
 			if err != nil {
 				return err
 			}
@@ -233,7 +256,7 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 			}
 		}
 
-		// if pin version is present with this config deployment we will add it to pin -> config version mapping bucket
+		// if pin version is present with this deployment we will add it to pin -> version mapping bucket
 		if deployment.PinVersion != "" {
 			var (
 				releaseBucket *bolt.Bucket
@@ -244,7 +267,9 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 				return err
 			}
 
-			if kindBucket, err = releaseBucket.CreateBucketIfNotExists([]byte(params.Kind)); err != nil {
+			// keyed by resourceKey, not kind: two different resources must
+			// never share a pin bucket.
+			if kindBucket, err = releaseBucket.CreateBucketIfNotExists([]byte(resourceKey)); err != nil {
 				return err
 			}
 
@@ -255,6 +280,18 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 	})
 
 	if err != nil {
+		var perr *PermissionError
+		if errors.As(err, &perr) {
+			ctx.SetStatusCode(http.StatusForbidden)
+			enc.Encode(ResponseMessage{Message: perr.Error()})
+			return
+		}
+		var verr *ValidationError
+		if errors.As(err, &verr) {
+			ctx.SetStatusCode(http.StatusBadRequest)
+			enc.Encode(ResponseMessage{Message: verr.Error()})
+			return
+		}
 		sc.Log.Error("error while creating a deployment",
 			zap.String("project", params.ProjectKey),
 			zap.Error(err))
@@ -270,13 +307,19 @@ func (sc *SailorCore) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 		Action:    "create_deployment",
 		Timestamp: time.Now(),
 		Details: map[string]any{
-			"kind":    params.Kind,
-			"version": version,
+			"resource": resourceKey,
+			"version":  version,
 		},
 	})
 
 	// TODO :: maybe we give proper deployment creation response afterwards..
-	enc.Encode(map[string]uint32{
-		"version": version,
+	enc.Encode(CreateDeploymentResponse{
+		Version:  version,
+		Warnings: warnings,
 	})
+}
+
+type CreateDeploymentResponse struct {
+	Version  uint32   `json:"version"`
+	Warnings []string `json:"warnings,omitempty"`
 }

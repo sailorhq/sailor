@@ -21,73 +21,81 @@ import (
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 )
 
-// RegisterResourceRoutes registers all resource-related routes
+// RegisterResourceRoutes registers all resource-related routes. Resource
+// kind (config/secret/misc) no longer exists - every resource is addressed
+// by name alone. Existing "config"/"secret" resources are unaffected since
+// their storage key already was the literal string "config"/"secret".
 func RegisterResourceRoutes(apiV1 *router.Group, core *handlers.SailorCore) {
 	// Create resource
 	createResourceHandler := core.Authenticated(core.CreateResourceHandler, v1.RBACConstraints{
 		Roles:       []string{RoleUser},
 		Permissions: []string{PermissionCreateResource},
 	})
-	apiV1.PUT("/resource/{namespace}/{app}/{kind}", createResourceHandler)
-	apiV1.PUT("/resource/{namespace}/{app}/{kind}/{name}", createResourceHandler)
+	apiV1.PUT("/resource/{namespace}/{app}/{name}", createResourceHandler)
 
 	// Get resource
-	apiV1.GET("/resource/{namespace}/{app}/{kind}", core.ClientCallable(core.GetResourceHandler))
-	apiV1.GET("/resource/{namespace}/{app}/{kind}/{name}", core.ClientCallable(core.GetResourceHandler))
+	apiV1.GET("/resource/{namespace}/{app}/{name}", core.ClientCallable(core.GetResourceHandler))
 
 	// Create deployment
 	createDeploymentHandler := core.Authenticated(core.CreateDeploymentHandler, v1.RBACConstraints{
 		Roles:       []string{RoleUser},
 		Permissions: []string{PermissionCreateDeployment},
 	})
-	apiV1.PUT("/resource/{namespace}/{app}/{kind}/deployment", createDeploymentHandler)
-	apiV1.PUT("/resource/{namespace}/{app}/{kind}/{name}/deployment", createDeploymentHandler)
+	apiV1.PUT("/resource/{namespace}/{app}/{name}/deployment", createDeploymentHandler)
 
 	// Get deployment
 	getDeploymentHandler := core.Authenticated(core.GetDeploymentHandler, v1.RBACConstraints{
 		Roles:       []string{RoleUser},
 		Permissions: []string{PermissionsViewDeploy},
 	})
-	apiV1.GET("/resource/{namespace}/{app}/{kind}/deployment", getDeploymentHandler)
-	apiV1.GET("/resource/{namespace}/{app}/{kind}/{name}/deployment", getDeploymentHandler)
+	apiV1.GET("/resource/{namespace}/{app}/{name}/deployment", getDeploymentHandler)
 
 	// Deploy resource
 	deployResourceHandler := core.Authenticated(core.DeployResourceHandler, v1.RBACConstraints{
 		Roles:       []string{RoleUser},
 		Permissions: []string{PermissionDeploy},
 	})
-	apiV1.POST("/resource/{namespace}/{app}/{kind}/deploy", deployResourceHandler)
-	apiV1.POST("/resource/{namespace}/{app}/{kind}/{name}/deploy", deployResourceHandler)
+	apiV1.POST("/resource/{namespace}/{app}/{name}/deploy", deployResourceHandler)
 
 	// Update resource setting
 	updateResourceSetting := core.Authenticated(core.UpdateResourceSetting, v1.RBACConstraints{
 		Roles:       []string{RoleUser},
 		Permissions: []string{PermissionEditSetting},
 	})
-	apiV1.POST("/resource/{namespace}/{app}/{kind}/setting", updateResourceSetting)
-	apiV1.POST("/resource/{namespace}/{app}/{kind}/{name}/setting", updateResourceSetting)
+	apiV1.POST("/resource/{namespace}/{app}/{name}/setting", updateResourceSetting)
 
 	// Get resource setting
 	getResourceSetting := core.Authenticated(core.GetResourceSetting, v1.RBACConstraints{
 		Roles:       []string{RoleUser},
 		Permissions: []string{PermissionViewSetting},
 	})
-	apiV1.GET("/resource/{namespace}/{app}/{kind}/setting", getResourceSetting)
-	apiV1.GET("/resource/{namespace}/{app}/{kind}/{name}/setting", getResourceSetting)
+	apiV1.GET("/resource/{namespace}/{app}/{name}/setting", getResourceSetting)
 
-	// Update resource schema
-	updateResourceSchemaHandler := core.Authenticated(core.UpdateResourceSchemaHandler, v1.RBACConstraints{
+	// Update resource gatekeeper script
+	updateResourceGatekeeperScriptHandler := core.Authenticated(core.UpdateResourceGatekeeperScriptHandler, v1.RBACConstraints{
 		Roles:       []string{RoleUser},
-		Permissions: []string{PermissionEditSchema},
+		Permissions: []string{PermissionEditGatekeeper},
 	})
-	apiV1.POST("/resource/{namespace}/{app}/{kind}/schema", updateResourceSchemaHandler)
-	apiV1.POST("/resource/{namespace}/{app}/{kind}/{name}/schema", updateResourceSchemaHandler)
+	apiV1.POST("/resource/{namespace}/{app}/{name}/gatekeeper", updateResourceGatekeeperScriptHandler)
 
-	// Get resource schema
-	getResourceSchemaHandler := core.Authenticated(core.GetResourceSchemaHandler, v1.RBACConstraints{
+	// Get resource gatekeeper script
+	getResourceGatekeeperScriptHandler := core.Authenticated(core.GetResourceGatekeeperScriptHandler, v1.RBACConstraints{
 		Roles:       []string{RoleUser},
-		Permissions: []string{PermissionViewSchema},
+		Permissions: []string{PermissionViewGatekeeper},
 	})
-	apiV1.GET("/resource/{namespace}/{app}/{kind}/schema", getResourceSchemaHandler)
-	apiV1.GET("/resource/{namespace}/{app}/{kind}/{name}/schema", getResourceSchemaHandler)
+	apiV1.GET("/resource/{namespace}/{app}/{name}/gatekeeper", getResourceGatekeeperScriptHandler)
+
+	// Test a gatekeeper script against sample data without saving it
+	testResourceGatekeeperScriptHandler := core.Authenticated(core.TestResourceGatekeeperScriptHandler, v1.RBACConstraints{
+		Roles:       []string{RoleUser},
+		Permissions: []string{PermissionEditGatekeeper},
+	})
+	apiV1.POST("/resource/{namespace}/{app}/{name}/gatekeeper/test", testResourceGatekeeperScriptHandler)
+
+	// List a resource's past gatekeeper scripts
+	getResourceGatekeeperScriptHistoryHandler := core.Authenticated(core.GetResourceGatekeeperScriptHistoryHandler, v1.RBACConstraints{
+		Roles:       []string{RoleUser},
+		Permissions: []string{PermissionViewGatekeeper},
+	})
+	apiV1.GET("/resource/{namespace}/{app}/{name}/gatekeeper/history", getResourceGatekeeperScriptHistoryHandler)
 }

@@ -141,6 +141,9 @@ func (sc *SailorCore) AuthCallbackHandler(ctx *fasthttp.RequestCtx) {
 			claims["iss"] = "sailor"
 			claims["sub"] = "sailor-oidc"
 			claims["aud"] = "sailor"
+			// override the IdP's own exp - sailor's session length is its
+			// own policy, not whatever the identity provider granted.
+			claims["exp"] = time.Now().Add(TOKEN_VALIDITY).Unix()
 			claims["roles"] = user.Roles
 			claims["permissions"] = user.Permissions
 			claims["allowed_apps"] = user.AllowedApps
@@ -158,6 +161,7 @@ func (sc *SailorCore) AuthCallbackHandler(ctx *fasthttp.RequestCtx) {
 			claims["iss"] = "sailor"
 			claims["sub"] = "sailor-oidc"
 			claims["aud"] = "sailor"
+			claims["exp"] = time.Now().Add(TOKEN_VALIDITY).Unix()
 			claims["access_key"] = sc.setting.AccessKey
 			claims["secret_key"] = sc.setting.SecretKey
 			sailorToken, err = jwtFromClaims(getMapClaims(claims), sc.setting.TokenKey)

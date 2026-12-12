@@ -17,9 +17,11 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -27,8 +29,11 @@ import (
 	"github.com/sailorhq/sailor/internal/bige"
 	"github.com/sailorhq/sailor/internal/types"
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/valyala/fasthttp"
 	bolt "go.etcd.io/bbolt"
+
+	diffmod "github.com/sergi/go-diff/diffmatchpatch"
 )
 
 type DeployResourceRequest struct {
@@ -40,21 +45,9 @@ func (sc *SailorCore) DeployResourceHandler(ctx *fasthttp.RequestCtx) {
 
 	params := extractSailorParams(ctx)
 
-	if params.Ns == "" || params.App == "" || params.Kind == "" {
+	if params.Ns == "" || params.App == "" || params.ResourceName == "" {
 		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "namespace or app should not be empty"})
-		return
-	}
-
-	if !params.Kind.IsOneOf(KindConfig, KindMisc, KindSecret) {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "unknown resource kind"})
-		return
-	}
-
-	if params.Kind.IsMisc() && params.ResourceName == "" {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "missing resource name"})
+		enc.Encode(ResponseMessage{Message: "namespace, app, or resource name should not be empty"})
 		return
 	}
 
@@ -87,8 +80,17 @@ func (sc *SailorCore) DeployResourceHandler(ctx *fasthttp.RequestCtx) {
 
 	claims := ctx.UserValue("__sailor_claims").(jwt.MapClaims)
 
+	var isRollback bool
+	var activeVersionNum uint32
+	var rollbackFromVersion string
+	var isNoOp bool
+	var noOpMessage string
+	var warnings []string
+
+	targetVersionStr := fmt.Sprint(uint32(intver))
+
 	err = sc.dbconns[params.ProjectKey].Update(func(tx *bolt.Tx) error {
-		resourceKey := params.Kind.ResourceKey(params.ResourceName)
+		resourceKey := params.ResourceName
 		versionKey := fmt.Sprintf("%s_version", resourceKey)
 		bigeVer := bige.ByteFromUInt32(uint32(intver))
 
@@ -99,7 +101,74 @@ func (sc *SailorCore) DeployResourceHandler(ctx *fasthttp.RequestCtx) {
 		}
 
 		metaBucket := tx.Bucket([]byte(BUCKET_META))
-		if err := metaBucket.Put([]byte(versionKey), bigeVer); err != nil {
+		currentBigeVer := metaBucket.Get([]byte(versionKey))
+		// a rollback is deploying a version older than what's currently active;
+		// activating a newer, not-yet-active version is a normal forward deploy
+		isRollback = currentBigeVer != nil && bige.UInt32FromByte(currentBigeVer) > uint32(intver)
+
+		if isRollback {
+			// if the currently active version is itself a rollback record that
+			// already points at this exact target, rolling back to it again
+			// would just append an identical-content version for no reason
+			var currentDep types.Deployment
+			if currentDepBytes := deploymentBucket.Get(currentBigeVer); currentDepBytes != nil {
+				json.Unmarshal(currentDepBytes, &currentDep)
+			}
+			if currentDep.IsRollback && currentDep.RollbackTo == targetVersionStr {
+				isNoOp = true
+				noOpMessage = fmt.Sprintf("current version is already a rollback to version %s, nothing deployed", targetVersionStr)
+				return nil
+			}
+		}
+
+		activeBigeVer := bigeVer
+		activeVersionNum = uint32(intver)
+		var contentToDeploy string
+		var rollbackToVersion string
+
+		if isRollback {
+			rollbackFromVersion = fmt.Sprint(bige.UInt32FromByte(currentBigeVer))
+			rollbackToVersion = targetVersionStr
+
+			// diffs must chain off the highest existing version, not the active
+			// one, since buildResource replays every patch from version 0 upward
+			lastBigeVer, _ := deploymentBucket.Cursor().Last()
+			builtLast := buildResource(sc.dbconns[params.ProjectKey], resourceKey, versionKey, true, nil)
+			builtTarget := buildResource(sc.dbconns[params.ProjectKey], resourceKey, versionKey, false, bigeVer)
+
+			differ := diffmod.New()
+			diff := differ.DiffMain(builtLast.Content, builtTarget.Content, true)
+			patchList := differ.PatchMake(builtLast.Content, builtTarget.Content, diff)
+			patch := differ.PatchToText(patchList)
+
+			next := bige.UInt32FromByte(lastBigeVer) + 1
+			activeBigeVer = bige.ByteFromUInt32(next)
+			activeVersionNum = next
+			contentToDeploy = builtTarget.Content
+
+			newDepBytes, err := json.Marshal(types.Deployment{
+				Description:  fmt.Sprintf("Rollback from ver. %s to ver. %s", rollbackFromVersion, rollbackToVersion),
+				Version:      fmt.Sprint(next),
+				Deployed:     true,
+				Diff:         patch,
+				CreatedAt:    time.Now().Format(time.RFC3339),
+				CreatedBy:    claims["email"].(string),
+				IsRollback:   true,
+				RollbackFrom: rollbackFromVersion,
+				RollbackTo:   rollbackToVersion,
+			})
+			if err != nil {
+				return err
+			}
+			if err = deploymentBucket.Put(activeBigeVer, newDepBytes); err != nil {
+				return err
+			}
+		} else {
+			builtRes := buildResource(sc.dbconns[params.ProjectKey], resourceKey, versionKey, false, bigeVer)
+			contentToDeploy = builtRes.Content
+		}
+
+		if err := metaBucket.Put([]byte(versionKey), activeBigeVer); err != nil {
 			return err
 		}
 
@@ -109,22 +178,93 @@ func (sc *SailorCore) DeployResourceHandler(ctx *fasthttp.RequestCtx) {
 		if err := json.Unmarshal(resBytes, &resource); err != nil {
 			return err
 		}
-		if resBytes, err = json.Marshal(&resource); err != nil {
-			return err
+
+		if resource.Encrypted && !validateRBAC(claims, "permissions", []string{"deploy_encrypted"}) {
+			return &PermissionError{Msg: "insufficient permissions to deploy an encrypted resource"}
+		}
+
+		// gatekeeper guards whatever ends up active, not just what's freshly
+		// created - a rollback (or forward-activate) must be re-validated
+		// against the current script too, otherwise a script tightened after
+		// this version was created could be silently bypassed by rolling
+		// back to it. Must run before FireDeploy below: that's an external
+		// side effect a bbolt transaction rollback can't undo.
+		if script := strings.TrimSpace(resource.GatekeeperScript); script != "" {
+			var rs map[string]any
+			if resource.Encrypted {
+				// contentToDeploy is the stored ciphertext (map[string]vault.SecretRecord)
+				// - decrypt it back to plaintext before validating. KEK
+				// derivation only needs server-side settings, no client-
+				// provided key, so this is safe to do unconditionally here.
+				var encSecrets map[string]vault.SecretRecord
+				if err := json.Unmarshal([]byte(contentToDeploy), &encSecrets); err != nil {
+					return err
+				}
+
+				kek, err := vault.DeriveKEK(sc.setting.SecretKey, []byte(sc.setting.AccessKey))
+				if err != nil {
+					return err
+				}
+
+				rs = make(map[string]any, len(encSecrets))
+				for k, rec := range encSecrets {
+					dek, err := vault.DecryptDEK(rec.EncryptedDEK, kek)
+					if err != nil {
+						return err
+					}
+					plain, err := vault.DecryptWithDEK(rec.EncryptedSecret, dek)
+					if err != nil {
+						return err
+					}
+					rs[k] = plain
+				}
+			} else {
+				lang := ""
+				if resource.Setting != nil {
+					lang = resource.Setting.Lang
+				}
+				rs = decodeForGatekeeper(lang, []byte(contentToDeploy))
+			}
+
+			messages, err := runGatekeeper(script, rs)
+			if err != nil {
+				return &ValidationError{Msg: err.Error()}
+			}
+
+			var errMessages []string
+			for _, m := range messages {
+				if m.Severity == "warning" {
+					warnings = append(warnings, m.Message)
+					continue
+				}
+				errMessages = append(errMessages, m.Message)
+			}
+			if len(errMessages) > 0 {
+				return &ValidationError{Msg: strings.Join(errMessages, "; ")}
+			}
+		}
+
+		// Kind is a deprecated rollout-window shim for plugs that haven't
+		// switched to reading Encrypted yet (a proto bool has no "unset"
+		// state distinct from false, so plugs need this dual-write until
+		// every plug consumer is confirmed upgraded) - see
+		// docs/RESOURCE_MODEL_MIGRATION.md. Remove Kind once that's done.
+		plugKind := "config"
+		if resource.Encrypted {
+			plugKind = "secret"
 		}
 
 		// start by deploying to plugs first
 		// TODO: check if we need this
 		// resourceName := fmt.Sprintf("%s-%s", params.App, resourceKey)
-		var builtRes = buildResource(sc.dbconns[params.ProjectKey], resourceKey, versionKey, false, bigeVer)
-
 		sigerr := sc.plugman.FireDeploy(&plugrpc.DeployRequest{
 			Ns:          params.Ns,
 			App:         params.App,
-			Kind:        string(params.Kind),
+			Kind:        plugKind,
+			Encrypted:   resource.Encrypted,
 			ResourceKey: resourceKey,
-			Version:     uint32(intver),
-			Content:     []byte(builtRes.Content),
+			Version:     activeVersionNum,
+			Content:     []byte(contentToDeploy),
 		})
 		// sigerr is not nil only when the FailurePolicy is "Fail"
 		if sigerr != nil {
@@ -132,14 +272,18 @@ func (sc *SailorCore) DeployResourceHandler(ctx *fasthttp.RequestCtx) {
 		}
 
 		// add to deployment history bucket
-		depHistory, err := tx.CreateBucketIfNotExists(fmt.Appendf(nil, FMT_BUCKET_DEPLOYMENT_HISTORY, deployment.Version))
+		historyVersion := fmt.Sprint(activeVersionNum)
+		depHistory, err := tx.CreateBucketIfNotExists(fmt.Appendf(nil, FMT_BUCKET_DEPLOYMENT_HISTORY, historyVersion))
 		if err != nil {
 			return err
 		}
 		histbytes, err := json.Marshal(types.DeploymentHistory{
-			Version:    deployment.Version,
-			DeployedBy: claims["email"].(string),
-			DeployedAt: time.Now().Format(time.RFC3339),
+			Version:      historyVersion,
+			DeployedBy:   claims["email"].(string),
+			DeployedAt:   time.Now().Format(time.RFC3339),
+			IsRollback:   isRollback,
+			RollbackFrom: rollbackFromVersion,
+			RollbackTo:   rollbackToVersion,
 		})
 		if err != nil {
 			return err
@@ -149,21 +293,46 @@ func (sc *SailorCore) DeployResourceHandler(ctx *fasthttp.RequestCtx) {
 	})
 
 	if err != nil {
+		var perr *PermissionError
+		if errors.As(err, &perr) {
+			ctx.SetStatusCode(http.StatusForbidden)
+			enc.Encode(ResponseMessage{Message: perr.Error()})
+			return
+		}
 		ctx.SetStatusCode(http.StatusBadRequest)
 		enc.Encode(ResponseMessage{Message: err.Error()})
 		return
+	}
+
+	if isNoOp {
+		ctx.SetStatusCode(http.StatusConflict)
+		enc.Encode(ResponseMessage{Message: noOpMessage})
+		return
+	}
+
+	auditAction := "deploy"
+	auditDetails := map[string]any{
+		"deployed_version": fmt.Sprint(activeVersionNum),
+	}
+	if isRollback {
+		auditAction = "rollback"
+		auditDetails["rollback_from"] = rollbackFromVersion
+		auditDetails["rollback_to"] = targetVersionStr
 	}
 
 	go sc.addAuditEvent(&v1.AuditEvent{
 		Namespace: params.Ns,
 		App:       params.App,
 		Username:  claims["email"].(string),
-		Action:    "deploy",
+		Action:    auditAction,
 		Timestamp: time.Now(),
-		Details: map[string]any{
-			"deployed_version": deployment.Version,
-		},
+		Details:   auditDetails,
 	})
 
-	enc.Encode(ResponseMessage{Message: "ok"})
+	enc.Encode(DeployResourceResponse{Message: "ok", Warnings: warnings})
+}
+
+type DeployResourceResponse struct {
+	Message  string   `json:"message"`
+	Warnings []string `json:"warnings,omitempty"`
 }

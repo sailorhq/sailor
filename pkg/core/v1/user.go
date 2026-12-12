@@ -28,6 +28,16 @@ type CreateUserResponse struct {
 	Pass string `json:"pass"`
 }
 
+// User is a sailor user's RBAC-relevant state - deliberately narrower than
+// the server's internal DBUser (no password hash).
+type User struct {
+	Email       string   `json:"email"`
+	Username    string   `json:"username"`
+	Permissions []string `json:"permissions"`
+	Roles       []string `json:"roles"`
+	AllowedApps []string `json:"allowed_apps"`
+}
+
 func (c *CoreAPIClient) CreateUser(user string) (*CreateUserResponse, error) {
 	// Construct the URL
 	url := fmt.Sprintf("%s/api/v1/auth/user", c.BaseURL)
@@ -69,4 +79,40 @@ func (c *CoreAPIClient) CreateUser(user string) (*CreateUserResponse, error) {
 	}
 
 	return &cur, nil
+}
+
+// GetUser fetches a sailor user's current RBAC state (roles, permissions,
+// allowed apps). Admin-only server-side.
+func (c *CoreAPIClient) GetUser(user string) (*User, error) {
+	url := fmt.Sprintf("%s/api/v1/auth/user/%s", c.BaseURL, user)
+
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("x-token", c.Token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.Client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to make request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode != 200 {
+		return nil, serverMessageToErr(b)
+	}
+
+	var u User
+	if err := json.Unmarshal(b, &u); err != nil {
+		return nil, err
+	}
+
+	return &u, nil
 }

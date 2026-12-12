@@ -18,8 +18,17 @@ package handlers
 import (
 	"encoding/json"
 
+	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 	"github.com/valyala/fasthttp"
 )
+
+// GetManifestResponse rides the running server's build Version alongside the
+// stored, admin-editable manifest - Version is server-computed and never
+// persisted or accepted back through UpdateManifestHandler.
+type GetManifestResponse struct {
+	v1.SailorManifest
+	Version string `json:"version"`
+}
 
 func (sc *SailorCore) GetManifestHandler(ctx *fasthttp.RequestCtx) {
 	enc := json.NewEncoder(ctx)
@@ -31,5 +40,5 @@ func (sc *SailorCore) GetManifestHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	enc.Encode(ss.Manifest)
+	enc.Encode(GetManifestResponse{SailorManifest: ss.Manifest, Version: sc.Version})
 }

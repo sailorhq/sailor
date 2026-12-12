@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -40,37 +39,21 @@ import (
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 	diffmod "github.com/sergi/go-diff/diffmatchpatch"
 	"github.com/valyala/fasthttp"
-
-	"github.com/go-playground/validator/v10"
 )
 
-type ResourceKind string
-
-func (rk ResourceKind) IsOneOf(kinds ...ResourceKind) bool {
-	return slices.Contains(kinds, rk)
-}
-
-func (rk ResourceKind) IsConfig() bool {
-	return rk == KindConfig
-}
-
-func (rk ResourceKind) IsSecret() bool {
-	return rk == KindSecret
-}
-
-func (rk ResourceKind) IsMisc() bool {
-	return rk == KindMisc
-}
-
-func (rk ResourceKind) ResourceKey(name string) string {
-	if rk == KindMisc {
-		return name
-	}
-	return string(rk)
-}
 
 const (
 	SAILS_FOLDER_PATH = "./sails"
+
+	// TOKEN_VALIDITY is how long an issued sailor JWT (basic-auth or OIDC)
+	// stays valid - long enough that CLI users aren't forced to re-login
+	// constantly across a multi-day workflow.
+	TOKEN_VALIDITY = 15 * 24 * time.Hour
+
+	// APP_TOKEN_VALIDITY is how long an app token (issued for a service,
+	// not a human) stays valid - a service shouldn't need to be
+	// re-provisioned with a fresh credential more than about once a year.
+	APP_TOKEN_VALIDITY = 365 * 24 * time.Hour
 
 	// -- ADMIN --
 	BUCKET_ADMIN = "_admin"
@@ -115,6 +98,11 @@ const (
 	// BUCKET_RELEASE contains all the release tags provided while creating a deployment
 	BUCKET_RELEASE = "release"
 
+	// BUCKET_APP_TOKENS holds AppTokenRecord metadata (never the signed
+	// token string itself) for a project, keyed by jti - lazily created on
+	// first app token mint, not present in every project's DB.
+	BUCKET_APP_TOKENS = "app_tokens"
+
 	// BUCKET_DEPLOYMENT contains buckets for each resource
 	// 		- config
 	// 		- secret
@@ -122,6 +110,12 @@ const (
 	// and each sub-bucket will contain list of deployments per resource
 	BUCKET_DEPLOYMENT             = "deployments"
 	FMT_BUCKET_DEPLOYMENT_HISTORY = "ver.%s_history"
+
+	// FMT_BUCKET_GATEKEEPER_HISTORY holds past Gatekeeper scripts for a
+	// resource, keyed by resourceKey (unlike FMT_BUCKET_DEPLOYMENT_HISTORY,
+	// which is keyed only by version number and can collide across
+	// resources that happen to reach the same version).
+	FMT_BUCKET_GATEKEEPER_HISTORY = "gatekeeper.%s_history"
 
 	// --- AUDIT ---
 	// BUCKET_AUDIT contains audit trail of each action taken
@@ -142,7 +136,13 @@ const (
 	SAILOR_CLAIMS_KEY = "__sailor_claims"
 )
 
-// -- RESOURCE TYPES INSIDE SAILOR --
+// KindConfig/KindSecret/KindMisc are not a real request concept anymore -
+// resource kind was consolidated into a single generic resource (arbitrary
+// content + a Lang hint) plus an orthogonal Encrypted flag. These constants
+// exist purely so existing tests can keep passing "config"/"secret"/"misc"
+// as conventional resource names (which, not coincidentally, is exactly
+// what a resource's storage key already was for these before consolidation)
+// without a mass rename across the test suite.
 const (
 	KindConfig = "config"
 	KindSecret = "secret"
@@ -177,6 +177,12 @@ type SailorCore struct {
 
 	setting *v1.SailorSetting
 
+	// Version is the running server binary's build version (injected via
+	// ldflags into cmd/sailor/main.go's Version var), surfaced over the wire
+	// so clients (the CLI) can detect a breaking version skew before it
+	// bites them.
+	Version string
+
 	Log *zap.Logger
 
 	// TODO :: we need to abstract all sail operations behind this
@@ -205,11 +211,12 @@ func initializeLogger() *zap.Logger {
 	return logger
 }
 
-func NewSailorCore() *SailorCore {
+func NewSailorCore(version string) *SailorCore {
 	log := initializeLogger()
 	sc := SailorCore{
 		dbconns:  make(map[string]*bolt.DB),
 		versions: make(map[string]string),
+		Version:  version,
 		Log:      log,
 		SailorSail: &sail.CoreSail{
 			ProjectMap: make(map[string]*bolt.DB),
@@ -226,6 +233,11 @@ func NewSailorCore() *SailorCore {
 
 	if err := sc.initInternalDatabase(BUCKET_ADMIN); err != nil {
 		sc.Log.Error("error while initializing admin sail", zap.Error(err))
+		return nil
+	}
+
+	if err := migrateSchemaPermissions(sc.dbconns[BUCKET_ADMIN]); err != nil {
+		sc.Log.Error("error while migrating edit_schema/view_schema permissions", zap.Error(err))
 		return nil
 	}
 
@@ -258,6 +270,56 @@ func NewSailorCore() *SailorCore {
 	sc.plugman.LoadV0(ss.Rxs)
 
 	return &sc
+}
+
+// migrateSchemaPermissions rewrites the now-retired "edit_schema"/
+// "view_schema" permission strings (from before Gatekeeper's routes were
+// renamed) to "edit_gatekeeper"/"view_gatekeeper" on every user that already
+// has them persisted, so upgrading doesn't silently revoke access already
+// granted through the RBAC API. Idempotent - a no-op once nothing is left
+// to rewrite. Runs on every startup.
+func migrateSchemaPermissions(db *bolt.DB) error {
+	if db == nil {
+		return nil
+	}
+
+	// literal strings, not the routes package's permission constants: routes
+	// imports handlers, so handlers importing routes here would be a cycle.
+	rename := map[string]string{
+		"edit_schema": "edit_gatekeeper",
+		"view_schema": "view_gatekeeper",
+	}
+
+	return db.Update(func(tx *bolt.Tx) error {
+		usersBucket := tx.Bucket([]byte(BUCKET_USERS))
+		if usersBucket == nil {
+			return nil
+		}
+
+		return usersBucket.ForEach(func(k, v []byte) error {
+			var user DBUser
+			if err := json.Unmarshal(v, &user); err != nil {
+				return err
+			}
+
+			changed := false
+			for i, p := range user.Permissions {
+				if newP, ok := rename[p]; ok {
+					user.Permissions[i] = newP
+					changed = true
+				}
+			}
+			if !changed {
+				return nil
+			}
+
+			updated, err := json.Marshal(&user)
+			if err != nil {
+				return err
+			}
+			return usersBucket.Put(k, updated)
+		})
+	})
 }
 
 func (sc *SailorCore) loadSailFiles() (err error) {
@@ -298,9 +360,60 @@ func (sc *SailorCore) loadProject(sailFolder, projectKey string) error {
 		return err
 	}
 
+	if err := migrateSecretResourceEncryption(db); err != nil {
+		sc.Log.Error("error while migrating secret resource encryption flag",
+			zap.String("project", projectKey), zap.Error(err))
+		return err
+	}
+
 	sc.dbconns[projectKey] = db
 	sc.SailorSail.(*sail.CoreSail).ProjectMap[projectKey] = db
 	return nil
+}
+
+// migrateSecretResourceEncryption backfills Encrypted: true onto the literal
+// "secret" resource for projects whose data predates the Encrypted field -
+// on those, resource kind (inferred purely from the name "secret") was the
+// only signal that a resource's deployment data was individually
+// envelope-encrypted, and an absent "encrypted" key in old, persisted JSON
+// unmarshals to false. Fresh projects (created via CreateProjectHandler)
+// never need this: they start with an empty BUCKET_RESOURCE and get
+// Encrypted set correctly at creation time. Idempotent - a no-op once the
+// flag is already set or no "secret" resource exists yet. Runs once per
+// project db load (startup and recon).
+func migrateSecretResourceEncryption(db *bolt.DB) error {
+	if db == nil {
+		return nil
+	}
+
+	return db.Update(func(tx *bolt.Tx) error {
+		resourceBucket := tx.Bucket([]byte(BUCKET_RESOURCE))
+		if resourceBucket == nil {
+			return nil
+		}
+
+		resBytes := resourceBucket.Get([]byte(KindSecret))
+		if resBytes == nil {
+			return nil
+		}
+
+		var resource v1.SailorResource
+		if err := json.Unmarshal(resBytes, &resource); err != nil {
+			return err
+		}
+
+		if resource.Encrypted {
+			return nil
+		}
+
+		resource.Encrypted = true
+		updated, err := json.Marshal(&resource)
+		if err != nil {
+			return err
+		}
+
+		return resourceBucket.Put([]byte(KindSecret), updated)
+	})
 }
 
 // perfromProjectRecon performs a recon activity to check all the projects are loaded
@@ -470,9 +583,9 @@ type SailorParams struct {
 	Ns         string
 	App        string
 
-	// ResourceName is used incase of Misc Resource
+	// ResourceName identifies the resource - always required for any
+	// resource-scoped route.
 	ResourceName string
-	Kind         ResourceKind
 	Body         []byte
 
 	// authentication
@@ -498,11 +611,19 @@ func extractSailorParams(ctx *fasthttp.RequestCtx) SailorParams {
 
 	if sp.Ns != "" && sp.App != "" {
 		sp.ProjectKey = fmt.Sprintf("%s_%s", sp.Ns, sp.App)
-	}
-
-	// kind is not available while creating a project
-	if k, ok := ctx.UserValue("kind").(string); ok {
-		sp.Kind = ResourceKind(k)
+	} else if projectKey, ok := ctx.UserValue("projectKey").(string); ok && projectKey != "" {
+		// Routes that take a single combined {projectKey} path segment (e.g.
+		// GET /project/{projectKey}/resources) don't populate namespace/app
+		// separately - split it back out so Authenticated's allowed_apps
+		// check (which needs Ns/ProjectKey) still runs for these routes
+		// instead of silently being skipped because ProjectKey looked empty.
+		// Namespace/app names are validated elsewhere to be [a-z0-9-]+ (no
+		// underscores), so the "_" separator is unambiguous.
+		sp.ProjectKey = projectKey
+		if ns, app, found := strings.Cut(projectKey, "_"); found {
+			sp.Ns = ns
+			sp.App = app
+		}
 	}
 
 	// name produces nil value if the path does not contain name, so
@@ -518,46 +639,24 @@ type ResponseMessage struct {
 	Message string `json:"message"`
 }
 
-// TODO :: make it a sailor core method
-func hasRuleForAllKeys(mainMap, subMap map[string]any, parent string) error {
-	// OPT :: instead of throwing error one by one , we can get all the missing rule keys
-	// and then form a single error at one time
-	for key := range mainMap {
-		keyPath := fmt.Sprintf("%s.%s", parent, key)
-		if _, ok := subMap[key]; !ok {
-			return fmt.Errorf("rule for %s not present in schema", keyPath)
-		} else if nestedMap, ok := mainMap[key].(map[string]any); ok {
-			return hasRuleForAllKeys(nestedMap, subMap[key].(map[string]any), keyPath)
-		}
-	}
-	return nil
+// ValidationError is returned when gatekeeper validation fails on a
+// deployment request. Handlers can use errors.As to detect it and surface the underlying
+// message back to the caller with a 400 status.
+type ValidationError struct {
+	Msg string
 }
 
-// TODO :: make it a sailor core method
-func validateWithRules(data, rules map[string]any) []string {
-	validate := validator.New()
+func (e *ValidationError) Error() string { return e.Msg }
 
-	errMap := validate.ValidateMap(data, rules)
-	if len(errMap) == 0 {
-		return nil
-	}
-
-	var messages = []string{}
-	for field, verr := range errMap {
-		if validationErrors, ok := verr.(validator.ValidationErrors); ok {
-			for _, fieldErr := range validationErrors {
-				// Default error message
-				message := fmt.Sprintf("validation for '%s' failed on the '%s' rule\n", field, fieldErr.Tag())
-				messages = append(messages, message)
-			}
-		} else {
-			// Other error
-			messages = append(messages, fmt.Sprintf("%s\n", verr))
-		}
-	}
-
-	return messages
+// PermissionError is returned when a request lacks a permission that could
+// only be checked in-handler (e.g. create_encrypted/deploy_encrypted, which
+// depend on the target resource's Encrypted flag - not knowable from the
+// route alone). Handlers use errors.As to detect it and respond 403.
+type PermissionError struct {
+	Msg string
 }
+
+func (e *PermissionError) Error() string { return e.Msg }
 
 type BuiltResource struct {
 	Content string `json:"content"`

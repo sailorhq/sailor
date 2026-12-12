@@ -29,7 +29,7 @@ func (sc *SailorCore) WithCors(handler fasthttp.RequestHandler) fasthttp.Request
 func setCorsHeaders(ctx *fasthttp.RequestCtx, origin string) {
 	ctx.Response.Header.Set("Access-Control-Allow-Origin", origin)
 	ctx.Response.Header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	ctx.Response.Header.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-token, x-user, x-pass")
-	ctx.Response.Header.Set("Access-Control-Expose-Headers", "x-resource-version")
+	ctx.Response.Header.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-token, x-user, x-pass, If-None-Match")
+	ctx.Response.Header.Set("Access-Control-Expose-Headers", "x-resource-version, x-resource-encrypted, ETag")
 	ctx.Response.Header.Set("Access-Control-Allow-Credentials", "true")
 }

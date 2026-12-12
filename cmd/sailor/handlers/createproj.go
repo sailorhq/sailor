@@ -106,6 +106,18 @@ func (sc *SailorCore) CreateProjectHandler(ctx *fasthttp.RequestCtx) {
 		return nil
 	})
 
+	// Every project gets one app token by default at creation, so a caller
+	// can start automating against it (e.g. CI, the k8s admission webhook)
+	// without a separate "create app token" round-trip. Minted before
+	// SailorSail.CreateProject/the plug signal below so a failure here still
+	// aborts early, consistent with the other checks in this handler.
+	defaultToken, err := sc.mintAppToken(params.ProjectKey, params.Ns, params.App, "default token created with project")
+	if err != nil {
+		ctx.SetStatusCode(http.StatusInternalServerError)
+		enc.Encode(ResponseMessage{Message: err.Error()})
+		return
+	}
+
 	if sc.SailorSail.CreateProject(params.Ns, params.App) != nil {
 		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
 		enc.Encode(ResponseMessage{Message: err.Error()})
@@ -135,7 +147,16 @@ func (sc *SailorCore) CreateProjectHandler(ctx *fasthttp.RequestCtx) {
 	})
 
 	enc.Encode(v1.ProjectResponse{
-		Key: params.ProjectKey,
+		Key:       params.ProjectKey,
+		SailorURI: createSailorURI(params.Ns, params.App, sc.setting.AccessKey, sc.setting.SecretKey, sc.setting.HostURL),
+		AppToken: &v1.AppToken{
+			ID:        defaultToken.ID,
+			Note:      defaultToken.Note,
+			CreatedAt: defaultToken.CreatedAt,
+			ExpiresAt: defaultToken.ExpiresAt,
+			Revoked:   defaultToken.Revoked,
+			Token:     defaultToken.Token,
+		},
 	})
 }
 

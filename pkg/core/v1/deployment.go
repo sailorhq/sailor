@@ -25,29 +25,25 @@ import (
 )
 
 type DeploymentResponse struct {
-	Deployments []Deployment `json:"deployments"`
+	Deployments   []Deployment `json:"deployments"`
+	ActiveVersion string       `json:"active_version"`
 }
 
 type Deployment struct {
-	Version     string `json:"version"`
-	Description string `json:"description"`
-	CreatedAt   string `json:"created_at"`
-	CreatedBy   string `json:"created_by"`
+	Version      string `json:"version"`
+	Description  string `json:"description"`
+	CreatedAt    string `json:"created_at"`
+	CreatedBy    string `json:"created_by"`
+	IsRollback   bool   `json:"is_rollback,omitempty"`
+	RollbackFrom string `json:"rollback_from,omitempty"`
+	RollbackTo   string `json:"rollback_to,omitempty"`
 }
 
-func (c *CoreAPIClient) GetDeployment(ns, app, kind, name, token, version string) (*DeploymentResponse, error) {
-	// Construct the URL
-	var url string
-
-	switch kind {
-	case "config", "secret":
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/deployment", c.BaseURL, ns, app, kind)
-	case "misc":
-		if name == "" {
-			return nil, errors.New("misc resource must have a name")
-		}
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/%s/deployment", c.BaseURL, ns, app, kind, name)
+func (c *CoreAPIClient) GetDeployment(ns, app, name, token, version string) (*DeploymentResponse, error) {
+	if name == "" {
+		return nil, errors.New("resource must have a name")
 	}
+	url := fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/deployment", c.BaseURL, ns, app, name)
 
 	// Create the PUT request
 	req, err := http.NewRequest("GET", url, nil)
@@ -83,22 +79,19 @@ func (c *CoreAPIClient) GetDeployment(ns, app, kind, name, token, version string
 	return &depResp, nil
 }
 
-func (c *CoreAPIClient) CreateDeployment(ns, app, kind, name, desc, pinVersion string, localVersion int, data any) (*any, error) {
-	// Construct the URL
-	var url string
-	dataKey := fmt.Sprintf("%s_data", kind)
-	switch kind {
-	case "config", "secret":
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/deployment", c.BaseURL, ns, app, kind)
-	case "misc":
-		if name == "" {
-			return nil, errors.New("misc resource must have a name")
-		}
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/%s/deployment", c.BaseURL, ns, app, kind, name)
+// CreateDeployment creates a new deployment version. Pass data for an
+// unencrypted resource (whatever its Lang expects - JSON, YAML, TOML, or
+// opaque text, as a string), or secretData for an Encrypted one - exactly
+// one of the two should be non-empty depending on the target resource.
+func (c *CoreAPIClient) CreateDeployment(ns, app, name, desc, pinVersion string, localVersion int, data string, secretData map[string]string) (*any, error) {
+	if name == "" {
+		return nil, errors.New("resource must have a name")
 	}
+	url := fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/deployment", c.BaseURL, ns, app, name)
 
 	b, err := json.Marshal(&map[string]any{
-		dataKey:         data,
+		"data":          data,
+		"secret_data":   secretData,
 		"desc":          desc,
 		"local_version": localVersion,
 		"pin_version":   pinVersion,
@@ -143,18 +136,11 @@ func (c *CoreAPIClient) CreateDeployment(ns, app, kind, name, desc, pinVersion s
 	return &version, nil
 }
 
-func (c *CoreAPIClient) Deploy(ns, app, kind, name, token, version string) error {
-	// Construct the URL
-	var url string
-	switch kind {
-	case "config", "secret":
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/deploy", c.BaseURL, ns, app, kind)
-	case "misc":
-		if name == "" {
-			return errors.New("misc resource must have a name")
-		}
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/%s/deploy", c.BaseURL, ns, app, kind, name)
+func (c *CoreAPIClient) Deploy(ns, app, name, token, version string) error {
+	if name == "" {
+		return errors.New("resource must have a name")
 	}
+	url := fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/deploy", c.BaseURL, ns, app, name)
 
 	b, err := json.Marshal(&map[string]any{
 		"version": version,

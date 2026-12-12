@@ -17,6 +17,8 @@ package main
 
 import (
 	"os"
+	"strings"
+	"sync"
 
 	"github.com/sailorhq/sailor/cmd/sailor/handlers"
 	"github.com/sailorhq/sailor/cmd/sailor/routes"
@@ -31,7 +33,7 @@ import (
 var Version string
 
 func main() {
-	core := handlers.NewSailorCore()
+	core := handlers.NewSailorCore(Version)
 
 	if core == nil {
 		panic("core of sailor was unable to start! check for errors...")
@@ -71,7 +73,44 @@ func main() {
 		coreHandler = core.WithCors(r.Handler)
 	}
 
-	if err := fasthttp.ListenAndServe(port, coreHandler); err != nil {
-		core.Log.Error("unable to start sailor core", zap.Error(err))
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+
+		// Use ListenAndServe for non-TLS (HTTP)
+		if err := fasthttp.ListenAndServe(port, coreHandler); err != nil {
+			core.Log.Error("unable to start sailor core [http]", zap.Error(err))
+		}
+	}()
+
+	// Start HTTPS listener only when SAILOR_SECURE is enabled and both
+	// TLS cert and key paths are explicitly provided via environment variables.
+	secureFlag := os.Getenv("SAILOR_SECURE")
+	tlsCert := os.Getenv("SAILOR_TLS_CERT")
+	tlsKey := os.Getenv("SAILOR_TLS_KEY")
+	if strings.EqualFold(secureFlag, "true") || secureFlag == "1" {
+		if tlsCert != "" && tlsKey != "" {
+			tlsPort := os.Getenv("SAILOR_TLS_PORT")
+			if tlsPort == "" {
+				tlsPort = ":443"
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+
+				core.Log.Info("[🐧] starting core secure server", zap.String("port", tlsPort))
+
+				if err := fasthttp.ListenAndServeTLS(tlsPort, tlsCert, tlsKey, coreHandler); err != nil {
+					core.Log.Error("unable to start sailor core [https]", zap.Error(err))
+				}
+			}()
+		} else {
+			core.Log.Warn("SAILOR_SECURE is enabled but SAILOR_TLS_CERT or SAILOR_TLS_KEY is missing; skipping HTTPS listener")
+		}
 	}
+
+	// Wait forever
+	wg.Wait()
 }

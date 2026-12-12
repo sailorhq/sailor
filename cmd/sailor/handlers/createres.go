@@ -32,21 +32,9 @@ func (sc *SailorCore) CreateResourceHandler(ctx *fasthttp.RequestCtx) {
 
 	params := extractSailorParams(ctx)
 
-	if params.Ns == "" || params.App == "" || params.Kind == "" {
+	if params.Ns == "" || params.App == "" || params.ResourceName == "" {
 		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "namespace or app should not be empty"})
-		return
-	}
-
-	if !params.Kind.IsOneOf(KindConfig, KindMisc, KindSecret) {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "unknown resource kind"})
-		return
-	}
-
-	if params.Kind.IsMisc() && params.ResourceName == "" {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "missing resource name"})
+		enc.Encode(ResponseMessage{Message: "namespace, app, or resource name should not be empty"})
 		return
 	}
 
@@ -64,15 +52,26 @@ func (sc *SailorCore) CreateResourceHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// if setting is not present add default setting
+	// if setting is not present add default setting - json, not text: every
+	// resource was implicitly JSON-shaped before Lang existed, so this
+	// keeps Gatekeeper (which needs a decoder to see anything beyond raw
+	// content) working the same way for a resource that doesn't explicitly
+	// set a language.
 	if resource.Setting == nil {
 		resource.Setting = &v1.ResourceSetting{
-			Lang: "text",
+			Lang: "json",
 		}
 	}
 
+	claims := ctx.UserValue("__sailor_claims").(jwt.MapClaims)
+	if resource.Encrypted && !validateRBAC(claims, "permissions", []string{"create_encrypted"}) {
+		ctx.SetStatusCode(http.StatusForbidden)
+		enc.Encode(ResponseMessage{Message: "insufficient permissions to create an encrypted resource"})
+		return
+	}
+
 	err = sc.dbconns[params.ProjectKey].Update(func(tx *bolt.Tx) error {
-		resourceKey := params.Kind.ResourceKey(params.ResourceName)
+		resourceKey := params.ResourceName
 
 		resourceBucket := tx.Bucket([]byte(BUCKET_RESOURCE))
 		resBytes := resourceBucket.Get([]byte(resourceKey))
@@ -99,7 +98,6 @@ func (sc *SailorCore) CreateResourceHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	claims := ctx.UserValue("__sailor_claims").(jwt.MapClaims)
 	go sc.addAuditEvent(&v1.AuditEvent{
 		Namespace: params.Ns,
 		App:       params.App,
@@ -107,7 +105,8 @@ func (sc *SailorCore) CreateResourceHandler(ctx *fasthttp.RequestCtx) {
 		Action:    "create_resource",
 		Timestamp: time.Now(),
 		Details: map[string]any{
-			"kind": params.Kind,
+			"resource":  params.ResourceName,
+			"encrypted": resource.Encrypted,
 		},
 	})
 

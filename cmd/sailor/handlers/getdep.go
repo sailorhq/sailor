@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/sailorhq/sailor/internal/bige"
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 	"github.com/valyala/fasthttp"
 	"go.etcd.io/bbolt"
@@ -30,21 +31,9 @@ func (sc *SailorCore) GetDeploymentHandler(ctx *fasthttp.RequestCtx) {
 
 	params := extractSailorParams(ctx)
 
-	if params.Ns == "" || params.App == "" || params.Kind == "" {
+	if params.Ns == "" || params.App == "" || params.ResourceName == "" {
 		ctx.SetStatusCode(fasthttp.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "namespace or app should not be empty"})
-		return
-	}
-
-	if params.Kind != KindConfig && params.Kind != KindSecret && params.Kind != KindMisc {
-		ctx.SetStatusCode(fasthttp.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "unknown resource kind"})
-		return
-	}
-
-	if params.Kind == KindMisc && params.ResourceName == "" {
-		ctx.SetStatusCode(fasthttp.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "missing resource name"})
+		enc.Encode(ResponseMessage{Message: "namespace, app, or resource name should not be empty"})
 		return
 	}
 
@@ -67,9 +56,15 @@ func (sc *SailorCore) GetDeploymentHandler(ctx *fasthttp.RequestCtx) {
 		Deployments: []v1.Deployment{},
 	}
 	err := sc.dbconns[params.ProjectKey].View(func(tx *bbolt.Tx) error {
-		resourceKey := params.Kind.ResourceKey(params.ResourceName)
+		resourceKey := params.ResourceName
 		deploymentBucket := tx.Bucket([]byte(BUCKET_DEPLOYMENT)).Bucket([]byte(resourceKey))
 		metaBucket := tx.Bucket([]byte(BUCKET_META))
+
+		versionKey := fmt.Sprintf("%s_version", resourceKey)
+		activeBigeVer := metaBucket.Get([]byte(versionKey))
+		if activeBigeVer != nil {
+			depResp.ActiveVersion = fmt.Sprint(bige.UInt32FromByte(activeBigeVer))
+		}
 
 		switch version {
 		case "all":
@@ -83,9 +78,7 @@ func (sc *SailorCore) GetDeploymentHandler(ctx *fasthttp.RequestCtx) {
 				depResp.Deployments = append(depResp.Deployments, dep)
 			}
 		case "latest":
-			versionKey := fmt.Sprintf("%s_version", resourceKey)
-			latest := metaBucket.Get([]byte(versionKey))
-			depBytes := deploymentBucket.Get(latest)
+			depBytes := deploymentBucket.Get(activeBigeVer)
 			if depBytes == nil {
 				return fmt.Errorf("%s not found", version)
 			}

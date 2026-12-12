@@ -11,6 +11,7 @@ type MockSail struct {
 	GetProjectsFunc      func() ([]types.Project, error)
 	GetCurrentDeployedVersionFunc func(projectKey, kind string) uint32
 	GetResourceKeysFunc  func(projectKey string) ([]string, error)
+	GetResourceEncryptedMapFunc func(projectKey string) (map[string]bool, error)
 	GetPinnedVersionFunc func(projectKey, kind, releaseVer string) (uint32, error)
 	BuildResourceFunc    func(projectKey, resourceKey, versionKey string, onTopOfLastDeployment bool, overrideMaxVersion []byte) (string, uint32)
 }
@@ -46,6 +47,13 @@ func (m *MockSail) GetCurrentDeployedVersion(projectKey, kind string) uint32 {
 func (m *MockSail) GetResourceKeys(projectKey string) ([]string, error) {
 	if m.GetResourceKeysFunc != nil {
 		return m.GetResourceKeysFunc(projectKey)
+	}
+	return nil, nil
+}
+
+func (m *MockSail) GetResourceEncryptedMap(projectKey string) (map[string]bool, error) {
+	if m.GetResourceEncryptedMapFunc != nil {
+		return m.GetResourceEncryptedMapFunc(projectKey)
 	}
 	return nil, nil
 }

@@ -91,7 +91,10 @@ func (sc *SailorCore) Authenticated(next fasthttp.RequestHandler, pnr v1.RBACCon
 		hasValidRole := validateRBAC(mc, "roles", pnr.Roles)
 		hasValidPermissions := validateRBAC(mc, "permissions", pnr.Permissions)
 
-		email := mc["email"].(string)
+		// app tokens (mc["sub"] == "sailor-app") carry no "email" claim at
+		// all - a plain type assertion here would panic on every app-token
+		// request, so this is deliberately the safe two-value form.
+		email, _ := mc["email"].(string)
 		if !hasValidRole || !hasValidPermissions {
 			sc.Log.Error("invalid permissions",
 				zap.String("email", email),
@@ -112,14 +115,37 @@ func (sc *SailorCore) Authenticated(next fasthttp.RequestHandler, pnr v1.RBACCon
 		)
 
 		params := extractSailorParams(ctx)
-		isProjectCreationPath := strings.HasPrefix(string(ctx.Path()), "/api/v1/project")
+
+		// app tokens are revocable, unlike human tokens - check this before
+		// anything else project-scoped runs. Human tokens (no "sub" ==
+		// "sailor-app") skip this entirely: no added DB lookup, no
+		// behavior change, for the existing login flow.
+		if sub, _ := mc["sub"].(string); sub == "sailor-app" {
+			jti, _ := mc["jti"].(string)
+			if jti == "" || !sc.isAppTokenValid(params.ProjectKey, jti) {
+				sc.Log.Warn("a revoked or unknown app token was used",
+					zap.String("project", params.ProjectKey),
+					zap.String("from_ip", ctx.RemoteIP().String()))
+				ctx.SetStatusCode(fasthttp.StatusForbidden)
+				enc.Encode(ResponseMessage{"app token revoked or unknown"})
+				return
+			}
+		}
+
+		// Only the literal create-project request is exempt from the
+		// allowed_apps check below - a caller obviously can't already be
+		// "allowed" on a project that doesn't exist yet (role/permission
+		// checks above already gate who may create one). This used to be
+		// `strings.HasPrefix(ctx.Path(), "/api/v1/project")`, which matches
+		// every project-scoped route (tokens, resources, deployments, ...)
+		// since they all share that prefix - silently disabling the
+		// allowed_apps check everywhere, not just at creation.
+		isProjectCreationPath := string(ctx.Method()) == fasthttp.MethodPut &&
+			string(ctx.Path()) == fmt.Sprintf("/api/v1/project/%s/%s", params.Ns, params.App)
 		if params.ProjectKey != "" && !isProjectCreationPath {
 			// we will do validations only if we got the project key
 			// if we don't have it we let the main handler throw an error
-			isAllowedToPerformAction := validateRBAC(mc, "allowed_apps", []string{
-				params.ProjectKey,
-				fmt.Sprintf("%s-*", params.Ns), // namespace wildcard permission
-			})
+			isAllowedToPerformAction := isProjectAllowed(mc, params.ProjectKey, params.Ns)
 
 			if !isAllowedToPerformAction {
 				sc.Log.Error("invalid project access",
@@ -170,6 +196,46 @@ func validateRBAC(claims jwt.MapClaims, key string, target []string) bool {
 
 	for _, t := range target {
 		if slices.Contains(dst, t) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isProjectAllowed reports whether the token's allowed_apps claim grants
+// access to this project. Unlike validateRBAC (exact match only - correct
+// for roles/permissions, which are never patterns), an allowed_apps entry
+// ending in "*" is a genuine prefix wildcard: "discovery-*" grants every
+// project whose namespace starts with "discovery-" (discovery-go-app,
+// discovery-payments, ...), not just a project whose key happens to equal
+// the literal string "discovery-*" character-for-character. An entry with
+// no "*" must still match the project key exactly.
+func isProjectAllowed(claims jwt.MapClaims, projectKey, ns string) bool {
+	raw, ok := claims["allowed_apps"].([]any)
+	if !ok {
+		return false
+	}
+
+	for _, v := range raw {
+		pattern, ok := v.(string)
+		if !ok {
+			continue
+		}
+
+		prefix, isWildcard := strings.CutSuffix(pattern, "*")
+		if !isWildcard {
+			if pattern == projectKey {
+				return true
+			}
+			continue
+		}
+
+		// prefix still has its trailing "-" (e.g. "discovery-"); also accept
+		// the namespace matching it with that "-" dropped, so a grant of
+		// "{ns}-*" keeps covering the bare namespace ns itself, same as
+		// before this fix.
+		if strings.HasPrefix(projectKey, prefix) || strings.HasPrefix(ns, prefix) || ns == strings.TrimSuffix(prefix, "-") {
 			return true
 		}
 	}

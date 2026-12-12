@@ -27,32 +27,30 @@ import (
 // TODO :: plugin fasthttp server for testing
 func TestCreateProject(t *testing.T) {
 	tests := []struct {
-		name           string
-		namespace      string
-		app            string
-		token          string
-		serverResponse func(w http.ResponseWriter, r *http.Request)
-		expectError    bool
-		expectedStatus int
+		name               string
+		namespace          string
+		app                string
+		token              string
+		serverResponse     func(w http.ResponseWriter, r *http.Request)
+		expectError        bool
+		expectedStatus     int
+		expectedSailorURI  string
 	}{
 		{
-			name:      "successful request",
+			name:      "successful request returns key and sailor_uri",
 			namespace: "sailor",
 			app:       "backend-core",
 			token:     "valid-token-123",
 			serverResponse: func(w http.ResponseWriter, r *http.Request) {
-				// Verify request method
 				if r.Method != "PUT" {
 					t.Errorf("Expected PUT method, got %s", r.Method)
 				}
 
-				// Verify URL path
 				expectedPath := "/api/v1/project/sailor/backend-core"
 				if r.URL.Path != expectedPath {
 					t.Errorf("Expected path %s, got %s", expectedPath, r.URL.Path)
 				}
 
-				// Verify headers
 				if r.Header.Get("x-token") != "valid-token-123" {
 					t.Errorf("Expected x-token header to be 'valid-token-123', got '%s'", r.Header.Get("x-token"))
 				}
@@ -62,21 +60,22 @@ func TestCreateProject(t *testing.T) {
 				}
 
 				w.WriteHeader(http.StatusOK)
-				w.Write([]byte(`{"status": "success"}`))
+				w.Write([]byte(`{"key":"sailor_backend-core","sailor_uri":"sailor://ak:sk@localhost/sailor/backend-core"}`))
 			},
-			expectError:    false,
-			expectedStatus: http.StatusOK,
+			expectError:       false,
+			expectedStatus:    http.StatusOK,
+			expectedSailorURI: "sailor://ak:sk@localhost/sailor/backend-core",
 		},
 		{
-			name:      "server error",
+			name:      "server error returns error",
 			namespace: "sailor",
 			app:       "backend-core",
 			token:     "valid-token-123",
 			serverResponse: func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusInternalServerError)
-				w.Write([]byte(`{"error": "internal server error"}`))
+				w.Write([]byte(`{"message": "internal server error"}`))
 			},
-			expectError:    false, // HTTP errors don't cause Go errors, just non-2xx status
+			expectError:    true,
 			expectedStatus: http.StatusInternalServerError,
 		},
 		{
@@ -91,10 +90,11 @@ func TestCreateProject(t *testing.T) {
 				}
 
 				w.WriteHeader(http.StatusOK)
-				w.Write([]byte(`{"status": "ok"}`))
+				w.Write([]byte(`{"key":"test-ns_test-app","sailor_uri":"sailor://ak:sk@localhost/test-ns/test-app"}`))
 			},
-			expectError:    false,
-			expectedStatus: http.StatusOK,
+			expectError:       false,
+			expectedStatus:    http.StatusOK,
+			expectedSailorURI: "sailor://ak:sk@localhost/test-ns/test-app",
 		},
 	}
 
@@ -118,10 +118,13 @@ func TestCreateProject(t *testing.T) {
 				t.Errorf("Expected no error but got: %v", err)
 			}
 
-			// If we got a response, check the status code
 			if resp != nil {
-				if resp.Key != fmt.Sprintf("%s_%s", tt.namespace, tt.app) {
-					t.Errorf("Expected project key %s, got %s", fmt.Sprintf("%s_%s", tt.namespace, tt.app), resp.Key)
+				expectedKey := fmt.Sprintf("%s_%s", tt.namespace, tt.app)
+				if resp.Key != expectedKey {
+					t.Errorf("expected key %q, got %q", expectedKey, resp.Key)
+				}
+				if tt.expectedSailorURI != "" && resp.SailorURI != tt.expectedSailorURI {
+					t.Errorf("expected sailor_uri %q, got %q", tt.expectedSailorURI, resp.SailorURI)
 				}
 			}
 		})

@@ -31,7 +31,15 @@ const (
 	PermissionDeploy           = "deploy"
 	PermissionViewSetting      = "view_setting"
 	PermissionEditSetting      = "edit_setting"
-	PermissionViewSchema       = "view_schema"
-	PermissionEditSchema       = "edit_schema"
+	PermissionViewGatekeeper   = "view_gatekeeper"
+	PermissionEditGatekeeper   = "edit_gatekeeper"
 	PermissionEditSignal       = "edit_signal"
+	// PermissionCreateEncrypted/PermissionDeployEncrypted are checked
+	// in-handler (not via route-level RBACConstraints, since whether a
+	// request targets an encrypted resource isn't known until the request
+	// body/stored resource is read) in addition to
+	// PermissionCreateResource/PermissionCreateDeployment - required only
+	// when the target resource is, or is being created as, Encrypted.
+	PermissionCreateEncrypted = "create_encrypted"
+	PermissionDeployEncrypted = "deploy_encrypted"
 )

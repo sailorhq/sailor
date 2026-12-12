@@ -20,32 +20,22 @@ import (
 	"fmt"
 	"net/http"
 
-	v1 "github.com/sailorhq/sailor/pkg/core/v1"
+	"github.com/sailorhq/sailor/internal/types"
 	"github.com/valyala/fasthttp"
 	bolt "go.etcd.io/bbolt"
 )
 
-func (sc *SailorCore) GetResourceSchemaHandler(ctx *fasthttp.RequestCtx) {
+// GetResourceGatekeeperScriptHistoryHandler lists a resource's past
+// Gatekeeper scripts, newest first. A resource with no history (never had a
+// script overwritten) returns an empty list, not an error.
+func (sc *SailorCore) GetResourceGatekeeperScriptHistoryHandler(ctx *fasthttp.RequestCtx) {
 	enc := json.NewEncoder(ctx)
-	enc.SetEscapeHTML(false)
 
 	params := extractSailorParams(ctx)
 
-	if params.Ns == "" || params.App == "" || params.Kind == "" {
+	if params.Ns == "" || params.App == "" || params.ResourceName == "" {
 		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "namespace or app should not be empty"})
-		return
-	}
-
-	if !params.Kind.IsOneOf(KindConfig, KindMisc, KindSecret) {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "unknown resource kind"})
-		return
-	}
-
-	if params.Kind.IsMisc() && params.ResourceName == "" {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "missing resource name"})
+		enc.Encode(ResponseMessage{Message: "namespace, app, or resource name should not be empty"})
 		return
 	}
 
@@ -55,30 +45,24 @@ func (sc *SailorCore) GetResourceSchemaHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	var schema map[string]any
+	history := make([]types.GatekeeperScriptHistory, 0)
 	err := sc.dbconns[params.ProjectKey].View(func(tx *bolt.Tx) error {
-		resourceKey := params.Kind.ResourceKey(params.ResourceName)
+		resourceKey := params.ResourceName
 
-		resourceBucket := tx.Bucket([]byte(BUCKET_RESOURCE))
-		resBytes := resourceBucket.Get([]byte(resourceKey))
-		if resBytes == nil {
-			return fmt.Errorf("%s is not created", resourceKey)
+		bucket := tx.Bucket(fmt.Appendf(nil, FMT_BUCKET_GATEKEEPER_HISTORY, resourceKey))
+		if bucket == nil {
+			return nil
 		}
 
-		var sailorRes v1.SailorResource
-		if err := json.Unmarshal(resBytes, &sailorRes); err != nil {
-			return err
-		}
-
-		schema = sailorRes.Schema
-
-		return nil
+		return bucket.ForEach(func(_, v []byte) error {
+			var entry types.GatekeeperScriptHistory
+			if err := json.Unmarshal(v, &entry); err != nil {
+				return err
+			}
+			history = append(history, entry)
+			return nil
+		})
 	})
-
-	if len(schema) == 0 {
-		ctx.SetStatusCode(http.StatusNotFound)
-		return
-	}
 
 	if err != nil {
 		ctx.SetStatusCode(http.StatusInternalServerError)
@@ -86,6 +70,11 @@ func (sc *SailorCore) GetResourceSchemaHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	ctx.Response.Header.Set("Content-Type", "application/json")
-	enc.Encode(schema)
+	// bucket keys are a monotonic per-bucket sequence, so ForEach visits
+	// oldest first - reverse to return newest first.
+	for i, j := 0, len(history)-1; i < j; i, j = i+1, j-1 {
+		history[i], history[j] = history[j], history[i]
+	}
+
+	enc.Encode(history)
 }

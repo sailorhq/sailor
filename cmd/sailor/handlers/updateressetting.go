@@ -32,21 +32,9 @@ func (sc *SailorCore) UpdateResourceSetting(ctx *fasthttp.RequestCtx) {
 
 	params := extractSailorParams(ctx)
 
-	if params.Ns == "" || params.App == "" || params.Kind == "" {
+	if params.Ns == "" || params.App == "" || params.ResourceName == "" {
 		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "namespace or app should not be empty"})
-		return
-	}
-
-	if !params.Kind.IsOneOf(KindConfig, KindMisc, KindSecret) {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "unknown resource kind"})
-		return
-	}
-
-	if params.Kind.IsMisc() && params.ResourceName == "" {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "missing resource name"})
+		enc.Encode(ResponseMessage{Message: "namespace, app, or resource name should not be empty"})
 		return
 	}
 
@@ -65,7 +53,7 @@ func (sc *SailorCore) UpdateResourceSetting(ctx *fasthttp.RequestCtx) {
 	}
 
 	err = sc.dbconns[params.ProjectKey].Update(func(tx *bolt.Tx) error {
-		resourceKey := params.Kind.ResourceKey(params.ResourceName)
+		resourceKey := params.ResourceName
 
 		resourceBucket := tx.Bucket([]byte(BUCKET_RESOURCE))
 		resBytes := resourceBucket.Get([]byte(resourceKey))

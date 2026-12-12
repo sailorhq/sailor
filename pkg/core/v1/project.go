@@ -23,7 +23,18 @@ import (
 )
 
 type ProjectResponse struct {
-	Key string `json:"key"`
+	Key       string `json:"key"`
+	SailorURI string `json:"sailor_uri"`
+
+	// AppToken is the default app token minted for the project at creation
+	// time - also retrievable later via ListAppTokens.
+	AppToken *AppToken `json:"app_token,omitempty"`
+}
+
+type ProjectListItem struct {
+	Ns        string `json:"ns"`
+	App       string `json:"app"`
+	SailorURI string `json:"sailor_uri"`
 }
 
 func (c *CoreAPIClient) CreateProject(namespace, app string) (*ProjectResponse, error) {

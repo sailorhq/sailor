@@ -51,7 +51,7 @@ func (sc *SailorCore) AuthBasicHandler(ctx *fasthttp.RequestCtx) {
 			"iss":          "sailor",
 			"sub":          "sailor-basic",
 			"aud":          "sailor",
-			"exp":          time.Now().Add(24 * time.Hour).Unix(),
+			"exp":          time.Now().Add(TOKEN_VALIDITY).Unix(),
 			"iat":          time.Now().Unix(),
 			"email":        user.Email,
 			"roles":        user.Roles,

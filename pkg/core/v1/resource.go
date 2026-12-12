@@ -43,34 +43,70 @@ type SignalSetting struct {
 }
 
 type SailorResource struct {
-	Schema  map[string]any   `json:"schema"`
-	Setting *ResourceSetting `json:"setting"`
+	// GatekeeperScript holds the Gatekeeper script (JavaScript source) used
+	// to validate deployment data for this resource — the one barrier that
+	// guards whatever is active for it.
+	GatekeeperScript string `json:"gatekeeper_script"`
+	// Encrypted marks this resource's deployment data as a flat
+	// map[string]string, individually envelope-encrypted per value —
+	// orthogonal to what the resource is named or what Lang it declares.
+	// Set at creation and not meant to change afterward.
+	Encrypted bool             `json:"encrypted"`
+	Setting   *ResourceSetting `json:"setting"`
+}
+
+// UnmarshalJSON tolerates resources stored before this was a plain string
+// keyed "gatekeeper_script" — it used to be a go-validator rule map keyed
+// "schema" (e.g. {"schema": {"strict": false}}). Legacy values are discarded
+// rather than migrated, per the clean-cut decision made when Gatekeeper
+// replaced the old Schema format — a resource with no "gatekeeper_script"
+// key at all (including one still holding the old "schema" key) just
+// decodes to an empty string, same as it always has; decoding must not
+// hard-fail just because an old record predates this field, or every
+// handler that loads a pre-existing resource breaks.
+func (r *SailorResource) UnmarshalJSON(data []byte) error {
+	type alias SailorResource
+	aux := struct {
+		GatekeeperScript json.RawMessage `json:"gatekeeper_script"`
+		*alias
+	}{
+		alias: (*alias)(r),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+
+	var script string
+	if len(aux.GatekeeperScript) > 0 {
+		if err := json.Unmarshal(aux.GatekeeperScript, &script); err != nil {
+			script = "" // legacy object-shaped schema (or any other non-string value)
+		}
+	}
+	r.GatekeeperScript = script
+	return nil
 }
 
 type ResourceData struct {
 	Version int    `json:"version"`
 	Data    []byte `json:"data"`
-	Kind    string `json:"kind"` // config, secret, misc
+	// Encrypted is read from the x-resource-encrypted response header on the
+	// same GET - the server has no separate, less-permissioned endpoint for
+	// this, since a client fetching content needs to know how to interpret
+	// it with the same auth footprint as reading the content itself.
+	Encrypted bool `json:"-"`
 }
 
 // CreateResource creates a resource inside sailor instance
-//
-// TODO :: kind to be of type ResourceKind and token should be the last parameter
-func (c *CoreAPIClient) CreateResource(ns, app, token, name string, kind string, setting ResourceSetting) error {
-	// Construct the URL
-	var url string
-
-	switch kind {
-	case "config", "secret":
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s", c.BaseURL, ns, app, kind)
-	case "misc":
-		if name == "" {
-			return errors.New("misc resource must have a name")
-		}
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/%s", c.BaseURL, ns, app, kind, name)
+func (c *CoreAPIClient) CreateResource(ns, app, token, name string, encrypted bool, setting ResourceSetting) error {
+	if name == "" {
+		return errors.New("resource must have a name")
 	}
+	url := fmt.Sprintf("%s/api/v1/resource/%s/%s/%s", c.BaseURL, ns, app, name)
 
-	b, err := json.Marshal(&setting)
+	b, err := json.Marshal(&struct {
+		Encrypted bool            `json:"encrypted"`
+		Setting   ResourceSetting `json:"setting"`
+	}{Encrypted: encrypted, Setting: setting})
 	if err != nil {
 		return err
 	}
@@ -104,22 +140,41 @@ func (c *CoreAPIClient) CreateResource(ns, app, token, name string, kind string,
 	return nil
 }
 
-// GetResource gets a resource inside sailor instance
-//
-// TODO :: kind to be of type ResourceKind and token should be the last parameter
-func (c *CoreAPIClient) GetResource(ns, app, kind, name string) (*ResourceData, error) {
-	// Construct the URL
-	var url string
-
-	switch kind {
-	case "config", "secret":
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s", c.BaseURL, ns, app, kind)
-	case "misc":
-		if name == "" {
-			return nil, errors.New("misc resource must have a name")
-		}
-		url = fmt.Sprintf("%s/api/v1/resource/%s/%s/%s/%s", c.BaseURL, ns, app, kind, name)
+// IsResourceEncrypted reports whether a resource is encrypted, read from the
+// x-resource-encrypted header on the resource content endpoint - available
+// as soon as the resource is created (even before it's ever deployed), and
+// with the same authorization footprint as reading the resource's content,
+// unlike GetResourceSetting which needs the separate view_setting
+// permission. Useful for a client deciding how to shape a deployment
+// request before it has any existing content to read.
+func (c *CoreAPIClient) IsResourceEncrypted(ns, app, name string) (bool, error) {
+	if name == "" {
+		return false, errors.New("resource must have a name")
 	}
+	url := fmt.Sprintf("%s/api/v1/resource/%s/%s/%s", c.BaseURL, ns, app, name)
+
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("x-token", c.Token)
+
+	resp, err := c.Client.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("failed to make request: %w", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+
+	return resp.Header.Get("x-resource-encrypted") == "true", nil
+}
+
+// GetResource gets a resource inside sailor instance
+func (c *CoreAPIClient) GetResource(ns, app, name string) (*ResourceData, error) {
+	if name == "" {
+		return nil, errors.New("resource must have a name")
+	}
+	url := fmt.Sprintf("%s/api/v1/resource/%s/%s/%s", c.BaseURL, ns, app, name)
 
 	// Create the PUT request
 	req, err := http.NewRequest("GET", url, nil)
@@ -157,7 +212,43 @@ func (c *CoreAPIClient) GetResource(ns, app, kind, name string) (*ResourceData, 
 	}
 
 	return &ResourceData{
-		Version: version,
-		Data:    b,
+		Version:   version,
+		Data:      b,
+		Encrypted: resp.Header.Get("x-resource-encrypted") == "true",
 	}, nil
+}
+
+// GetResourceList lists the names of every resource created inside a project.
+func (c *CoreAPIClient) GetResourceList(ns, app, token string) ([]string, error) {
+	url := fmt.Sprintf("%s/api/v1/project/%s_%s/resources", c.BaseURL, ns, app)
+
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("x-token", token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.Client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to make request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode != 200 {
+		return nil, serverMessageToErr(b)
+	}
+
+	var resources []string
+	if err := json.Unmarshal(b, &resources); err != nil {
+		return nil, err
+	}
+
+	return resources, nil
 }

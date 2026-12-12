@@ -2,12 +2,9 @@ package handlers
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 
-	plugrpc "github.com/sailorhq/plug/sdk/proto"
 	"github.com/sailorhq/sailor/cmd/sailor/sail"
-	"github.com/sailorhq/sailor/internal/bige"
 	"github.com/sailorhq/sailor/internal/constants"
 
 	"github.com/valyala/fasthttp"
@@ -19,6 +16,7 @@ import (
 )
 
 func (sc *SailorCore) K8sAdmissionHookHandler(ctx *fasthttp.RequestCtx) {
+	sc.Log.Info("admission hook received")
 	var admissionReq admissionv1.AdmissionReview
 	if err := json.Unmarshal(ctx.PostBody(), &admissionReq); err != nil {
 		sc.Log.Error("error unmarshalling admission review request", zap.Error(err))
@@ -64,6 +62,7 @@ func (sc *SailorCore) K8sAdmissionHookHandler(ctx *fasthttp.RequestCtx) {
 				Message: "error unmarshalling pod",
 			}
 		} else {
+			sc.Log.Info("recieved sailor hook for: ", zap.Any("pod", pod))
 			patch, err := sc.createSailorPatch(pod)
 			if err != nil {
 				sc.Log.Error("error creating sailor patch", zap.Error(err))
@@ -107,13 +106,18 @@ func (sc *SailorCore) createSailorPatch(pod *corev1.Pod) ([]byte, error) {
 	var (
 		err                  error
 		containerToOperateOn string
-		ns                   string
-		projectKey           string
-		csail                = sc.SailorSail.(*sail.CoreSail)
-		resourceKeys         []string
+		// ns                   string
+		projectKey   string
+		csail        = sc.SailorSail.(*sail.CoreSail)
+		resourceKeys []string
 	)
 	// --- CORE MUTATION LOGIC ---
 	for i := range mutatedPod.Spec.Containers {
+		// ns = mutatedPod.Namespace
+		containerToOperateOn = mutatedPod.Spec.Containers[i].Name
+		// ns = mutatedPod.Namespace
+		projectKey = csail.Core_CreateProjectKey(mutatedPod.Namespace, containerToOperateOn)
+
 		if _, ok := sc.dbconns[projectKey]; !ok {
 			sc.Log.Info("sailor project not found for container",
 				zap.String("projectKey", projectKey),
@@ -121,21 +125,33 @@ func (sc *SailorCore) createSailorPatch(pod *corev1.Pod) ([]byte, error) {
 			continue
 		}
 
-		// ns = mutatedPod.Namespace
-		containerToOperateOn = mutatedPod.Spec.Containers[i].Name
-		ns = mutatedPod.Namespace
-		projectKey = csail.Core_CreateProjectKey(mutatedPod.Namespace, containerToOperateOn)
-
 		// if HostURL is set in sailor settings, we do not need to set any other environment variable other than
 		// the URI
 		if sc.setting.HostURL != "" {
+			// SAILOR_URI is left byte-identical to before this change -
+			// already-deployed sailor-go versions that only know how to
+			// parse an ak:sk-embedded URI keep working, untouched, through
+			// the transition. SAILOR_TOKEN is new: a revocable, project-
+			// scoped app token, additive alongside it - a sailor-go
+			// upgraded to prefer SAILOR_TOKEN starts benefiting the moment
+			// its pod is next admitted, no coordinated flag-day required.
 			uriEnv := corev1.EnvVar{
 				Name: "SAILOR_URI",
 				Value: createSailorURI(mutatedPod.Namespace,
 					containerToOperateOn, sc.setting.AccessKey, sc.setting.SecretKey, sc.setting.HostURL),
 			}
-
 			mutatedPod.Spec.Containers[i].Env = append(mutatedPod.Spec.Containers[i].Env, uriEnv)
+
+			appToken, err := sc.getOrCreateWebhookAppToken(projectKey, mutatedPod.Namespace, containerToOperateOn)
+			if err != nil {
+				sc.Log.Error("error provisioning app token for pod",
+					zap.String("projectKey", projectKey), zap.Error(err))
+			} else {
+				mutatedPod.Spec.Containers[i].Env = append(mutatedPod.Spec.Containers[i].Env, corev1.EnvVar{
+					Name:  "SAILOR_TOKEN",
+					Value: appToken,
+				})
+			}
 		}
 
 		resourceKeys, err = csail.GetResourceKeys(projectKey)
@@ -143,15 +159,24 @@ func (sc *SailorCore) createSailorPatch(pod *corev1.Pod) ([]byte, error) {
 			return nil, err
 		}
 
-		// if there are no resources created in this project then we don't mutate anything
-		if len(resourceKeys) == 0 {
-			return nil, errors.New("no resource created in this project")
+		// kind (config/secret/misc) no longer exists as a stored concept -
+		// Encrypted is the signal for "shape this as a Kubernetes Secret".
+		// The resource literally named "config" keeps mapping to the
+		// ConfigMap mount for backward compatibility with the existing
+		// "<container>-config" ConfigMap naming convention below; everything
+		// else falls back to a generic mount, same as before.
+		encrypted, err := csail.GetResourceEncryptedMap(projectKey)
+		if err != nil {
+			return nil, err
 		}
+
+		// if there are no resources created in this project then we don't add volume mounts that's all
+		// we still add all the environment variables for this project, because it is marked for mutation
 
 		// for each resources present in this project, we create volume mounts based on their kind
 		for _, rk := range resourceKeys {
-			switch rk {
-			case constants.KindConfig:
+			switch {
+			case rk == "config":
 				// add volume mounts for sailor config
 				mutatedPod.Spec.Containers[i].VolumeMounts = append(
 					mutatedPod.Spec.Containers[i].VolumeMounts,
@@ -159,7 +184,7 @@ func (sc *SailorCore) createSailorPatch(pod *corev1.Pod) ([]byte, error) {
 						Name:      constants.CONFIG_VOLUME_NAME,
 						MountPath: constants.CONFIG_VOLUME_PATH,
 					})
-			case constants.KindSecret:
+			case encrypted[rk]:
 				// add volume mounts for sailor secret
 				mutatedPod.Spec.Containers[i].VolumeMounts = append(
 					mutatedPod.Spec.Containers[i].VolumeMounts,
@@ -224,8 +249,8 @@ func (sc *SailorCore) createSailorPatch(pod *corev1.Pod) ([]byte, error) {
 	// after this step so we are going to check for release tagging now
 	if releaseVersion, ok := pod.Labels[constants.LABEL_RELEASE_TAG]; ok {
 		for _, rk := range resourceKeys {
-			switch rk {
-			case constants.KindConfig:
+			switch {
+			case rk == "config":
 				configVer, err := csail.GetPinnedVersion(projectKey, rk, releaseVersion)
 				if err != nil {
 					continue
@@ -239,29 +264,30 @@ func (sc *SailorCore) createSailorPatch(pod *corev1.Pod) ([]byte, error) {
 					continue
 				}
 
-				content, _ := csail.BuildResource(
-					projectKey,
-					rk,
-					fmt.Sprintf("%s_version", rk),
-					false,
-					bige.ByteFromUInt32(configVer))
+				// FIXME: this should be uncommented once release-tag is properly configured
+				// content, _ := csail.BuildResource(
+				// 	projectKey,
+				// 	rk,
+				// 	fmt.Sprintf("%s_version", rk),
+				// 	false,
+				// 	bige.ByteFromUInt32(configVer))
 
-				kind := rk
-				if rk != KindConfig && rk != KindSecret {
-					kind = KindMisc
-				}
+				// kind := rk
+				// if rk != KindConfig && rk != KindSecret {
+				// 	kind = KindMisc
+				// }
 
-				err = sc.plugman.FireDeploy(&plugrpc.DeployRequest{
-					Ns:          ns,
-					App:         containerToOperateOn,
-					Kind:        kind,
-					ResourceKey: rk,
-					Version:     configVer,
-					Content:     []byte(content),
-				})
-				if err != nil {
-					return nil, err
-				}
+				// err = sc.plugman.FireDeploy(&plugrpc.DeployRequest{
+				// 	Ns:          ns,
+				// 	App:         containerToOperateOn,
+				// 	Kind:        kind,
+				// 	ResourceKey: rk,
+				// 	Version:     configVer,
+				// 	Content:     []byte(content),
+				// })
+				// if err != nil {
+				// 	return nil, err
+				// }
 			}
 		}
 

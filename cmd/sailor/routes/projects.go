@@ -35,4 +35,18 @@ func RegisterProjectRoutes(apiV1 *router.Group, core *handlers.SailorCore) {
 	apiV1.GET("/project/{projectKey}/resources", core.Authenticated(core.GetResourceList, v1.RBACConstraints{
 		Roles: []string{RoleAdmin, RoleUser},
 	}))
+
+	// App tokens: admin-only to mint/list/revoke, same gate as /auth/user.
+	apiV1.PUT("/project/{namespace}/{app}/token", core.Authenticated(core.CreateAppTokenHandler, v1.RBACConstraints{
+		Roles:       []string{RoleAdmin},
+		Permissions: []string{PermissionSuperAdmin},
+	}))
+	apiV1.GET("/project/{namespace}/{app}/token", core.Authenticated(core.ListAppTokensHandler, v1.RBACConstraints{
+		Roles:       []string{RoleAdmin, RoleUser},
+		Permissions: []string{PermissionSuperAdmin, PermissionCreateResource},
+	}))
+	apiV1.DELETE("/project/{namespace}/{app}/token/{id}", core.Authenticated(core.RevokeAppTokenHandler, v1.RBACConstraints{
+		Roles:       []string{RoleAdmin},
+		Permissions: []string{PermissionSuperAdmin},
+	}))
 }

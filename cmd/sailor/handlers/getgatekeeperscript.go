@@ -19,34 +19,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 	"github.com/valyala/fasthttp"
 	bolt "go.etcd.io/bbolt"
 )
 
-func (sc *SailorCore) UpdateResourceSchemaHandler(ctx *fasthttp.RequestCtx) {
+func (sc *SailorCore) GetResourceGatekeeperScriptHandler(ctx *fasthttp.RequestCtx) {
 	enc := json.NewEncoder(ctx)
 
 	params := extractSailorParams(ctx)
 
-	if params.Ns == "" || params.App == "" || params.Kind == "" {
+	if params.Ns == "" || params.App == "" || params.ResourceName == "" {
 		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "namespace or app should not be empty"})
-		return
-	}
-
-	if !params.Kind.IsOneOf(KindConfig, KindMisc, KindSecret) {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "unknown resource kind"})
-		return
-	}
-
-	if params.Kind.IsMisc() && params.ResourceName == "" {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "missing resource name"})
+		enc.Encode(ResponseMessage{Message: "namespace, app, or resource name should not be empty"})
 		return
 	}
 
@@ -56,16 +42,9 @@ func (sc *SailorCore) UpdateResourceSchemaHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	var schema map[string]any
-	err := json.Unmarshal(ctx.Request.Body(), &schema)
-	if err != nil {
-		ctx.SetStatusCode(http.StatusInternalServerError)
-		enc.Encode(ResponseMessage{Message: err.Error()})
-		return
-	}
-
-	err = sc.dbconns[params.ProjectKey].Update(func(tx *bolt.Tx) error {
-		resourceKey := params.Kind.ResourceKey(params.ResourceName)
+	var script string
+	err := sc.dbconns[params.ProjectKey].View(func(tx *bolt.Tx) error {
+		resourceKey := params.ResourceName
 
 		resourceBucket := tx.Bucket([]byte(BUCKET_RESOURCE))
 		resBytes := resourceBucket.Get([]byte(resourceKey))
@@ -78,14 +57,15 @@ func (sc *SailorCore) UpdateResourceSchemaHandler(ctx *fasthttp.RequestCtx) {
 			return err
 		}
 
-		sailorRes.Schema = schema
+		script = sailorRes.GatekeeperScript
 
-		if resBytes, err = json.Marshal(&sailorRes); err != nil {
-			return err
-		}
-
-		return resourceBucket.Put([]byte(resourceKey), resBytes)
+		return nil
 	})
+
+	if len(script) == 0 {
+		ctx.SetStatusCode(http.StatusNotFound)
+		return
+	}
 
 	if err != nil {
 		ctx.SetStatusCode(http.StatusInternalServerError)
@@ -93,15 +73,6 @@ func (sc *SailorCore) UpdateResourceSchemaHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	claims := ctx.UserValue("__sailor_claims").(jwt.MapClaims)
-	go sc.addAuditEvent(&v1.AuditEvent{
-		Namespace: params.Ns,
-		App:       params.App,
-		Username:  claims["email"].(string),
-		Action:    "update_schema",
-		Timestamp: time.Now(),
-		Details:   schema,
-	})
-
-	enc.Encode(ResponseMessage{Message: "ok"})
+	ctx.Response.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	ctx.SetBodyString(script)
 }

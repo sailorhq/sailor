@@ -4,11 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/golang-jwt/jwt/v5"
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 	"github.com/valyala/fasthttp"
 )
 
+// GetKeyPairHandler returns the sailor instance's KEK-derivation material
+// directly from server-side settings for any caller that already passed
+// ClientCallable (human token or non-revoked app token) - it used to
+// require the caller's own JWT to already carry access_key/secret_key
+// claims and just echoed them back, which is both circular (you needed
+// them to get them) and unusable by app tokens, which deliberately don't
+// carry those claims (see CreateAppTokenHandler).
 func (sc *SailorCore) GetKeyPairHandler(ctx *fasthttp.RequestCtx) {
 	enc := json.NewEncoder(ctx)
 	enc.SetEscapeHTML(false)
@@ -28,23 +34,8 @@ func (sc *SailorCore) GetKeyPairHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// we identified that a token is passed, this is passed only when a client like CLI
-	// is used to fetch a resource
-	claims := ctx.UserValue("__sailor_claims").(jwt.MapClaims)
-	if ak, ok := claims["access_key"].(string); !ok || ak == "" {
-		ctx.SetStatusCode(fasthttp.StatusBadRequest)
-		enc.Encode(ResponseMessage{"invalid token #5"})
-		return
-	}
-
-	if sk, ok := claims["secret_key"].(string); !ok || sk == "" {
-		ctx.SetStatusCode(fasthttp.StatusBadRequest)
-		enc.Encode(ResponseMessage{"invalid token #6"})
-		return
-	}
-
 	enc.Encode(v1.KeyPair{
-		AccessKey: claims["access_key"].(string),
-		SecretKey: claims["secret_key"].(string),
+		AccessKey: sc.setting.AccessKey,
+		SecretKey: sc.setting.SecretKey,
 	})
 }

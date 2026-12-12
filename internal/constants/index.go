@@ -27,17 +27,8 @@ const (
 	// BUCKET_RELEASE contains all the release tags provided while creating a deployment
 	BUCKET_RELEASE = "release"
 
-	// BUCKET_DEPLOYMENT contains buckets for each resource
-	// 		- config
-	// 		- secret
-	// 		- {key}-misc
-	// and each sub-bucket will contain list of deployments per resource
+	// BUCKET_DEPLOYMENT contains buckets for each resource, keyed by
+	// resource name - each sub-bucket contains the list of deployments for
+	// that resource.
 	BUCKET_DEPLOYMENT = "deployments"
-)
-
-// -- RESOURCE TYPES INSIDE SAILOR --
-const (
-	KindConfig = "config"
-	KindSecret = "secret"
-	KindMisc   = "misc"
 )

@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 
+	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
 )
@@ -17,7 +18,15 @@ func (sc *SailorCore) GetProjects(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	enc.Encode(projects)
+	result := make([]v1.ProjectListItem, len(projects))
+	for i, p := range projects {
+		result[i] = v1.ProjectListItem{
+			Ns:        p.Ns,
+			App:       p.App,
+			SailorURI: createSailorURI(p.Ns, p.App, sc.setting.AccessKey, sc.setting.SecretKey, sc.setting.HostURL),
+		}
+	}
+	enc.Encode(result)
 }
 
 func (sc *SailorCore) GetResourceList(ctx *fasthttp.RequestCtx) {

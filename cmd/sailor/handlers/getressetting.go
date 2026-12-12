@@ -31,21 +31,9 @@ func (sc *SailorCore) GetResourceSetting(ctx *fasthttp.RequestCtx) {
 
 	params := extractSailorParams(ctx)
 
-	if params.Ns == "" || params.App == "" || params.Kind == "" {
+	if params.Ns == "" || params.App == "" || params.ResourceName == "" {
 		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "namespace or app should not be empty"})
-		return
-	}
-
-	if !params.Kind.IsOneOf(KindConfig, KindMisc, KindSecret) {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "unknown resource kind"})
-		return
-	}
-
-	if params.Kind.IsMisc() && params.ResourceName == "" {
-		ctx.SetStatusCode(http.StatusBadRequest)
-		enc.Encode(ResponseMessage{Message: "missing resource name"})
+		enc.Encode(ResponseMessage{Message: "namespace, app, or resource name should not be empty"})
 		return
 	}
 
@@ -56,8 +44,9 @@ func (sc *SailorCore) GetResourceSetting(ctx *fasthttp.RequestCtx) {
 	}
 
 	var setting v1.ResourceSetting
+	var encrypted bool
 	err := sc.dbconns[params.ProjectKey].View(func(tx *bolt.Tx) error {
-		resourceKey := params.Kind.ResourceKey(params.ResourceName)
+		resourceKey := params.ResourceName
 
 		resourceBucket := tx.Bucket([]byte(BUCKET_RESOURCE))
 		resBytes := resourceBucket.Get([]byte(resourceKey))
@@ -71,6 +60,7 @@ func (sc *SailorCore) GetResourceSetting(ctx *fasthttp.RequestCtx) {
 		}
 
 		setting = *sailorRes.Setting
+		encrypted = sailorRes.Encrypted
 
 		return nil
 	})
@@ -82,5 +72,13 @@ func (sc *SailorCore) GetResourceSetting(ctx *fasthttp.RequestCtx) {
 	}
 
 	ctx.Response.Header.Set("Content-Type", "application/json")
-	enc.Encode(setting)
+	// Encrypted rides along read-only here - it lives on the resource itself,
+	// not ResourceSetting, so it can't be flipped back through the setting
+	// update endpoint (which only ever writes the embedded ResourceSetting).
+	enc.Encode(GetResourceSettingResponse{ResourceSetting: setting, Encrypted: encrypted})
+}
+
+type GetResourceSettingResponse struct {
+	v1.ResourceSetting
+	Encrypted bool `json:"encrypted"`
 }
