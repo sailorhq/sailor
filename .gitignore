@@ -1,7 +1,13 @@
 sails/
 docs/
 
-.DS_STORE*
+.DS_Store
+.DS_Store?
+*.key
+*.crt
+*.pem
+server.key
+server.crt
 
 # --- firebase stuffs --- 
 .firebase/
