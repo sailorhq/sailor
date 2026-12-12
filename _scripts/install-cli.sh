@@ -4,6 +4,6 @@ echo "Installing sailor CLI version $VERSION"
 
 cd ..
 go build -o sailor -ldflags "-X main.Version=$VERSION" cmd/cli/main.go
-sudo cp sailor /usr/local/bin
-sudo chmod +x /usr/local/bin/sailor
-rm sailor
+mkdir -p "$HOME/.sailor/bin"
+mv sailor "$HOME/.sailor/bin/sailor"
+chmod +x "$HOME/.sailor/bin/sailor"

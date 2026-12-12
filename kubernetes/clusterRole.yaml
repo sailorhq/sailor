@@ -1,0 +1,23 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sailor-global-secret-configmap-access
+rules:
+- apiGroups: [""]
+  resources: ["secrets", "configmaps"]
+  # "patch" is required for Server-Side Apply: client-go's typed Apply()
+  # issues a PATCH with content-type application/apply-patch+yaml under the
+  # hood, which this role did not previously grant. Without it, the k8s
+  # plug's SSA-based publish path 403s on every write. Added in the same
+  # change as the plug's move to SSA (sailorhq/plug, plugs/k8s) -- shipping
+  # one without the other leaves the plug unable to deploy anything at all.
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+
+# Separate rule, deliberately: ExpectedConsumers (Phase 2 of consumer version
+# reporting) needs to list Pods and read their specs to find which ones
+# reference a given ConfigMap/Secret by name. Least-privilege matters here
+# specifically -- this grant must never carry write verbs, since the plug
+# has no legitimate reason to ever create/update/patch a Pod.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
