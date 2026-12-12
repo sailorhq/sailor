@@ -25,7 +25,6 @@ import (
 
 	"github.com/mitchellh/go-homedir"
 	"github.com/sailorhq/sailor/cmd/cli/command"
-	"github.com/sailorhq/sailor/internal/types"
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 	"github.com/spf13/cobra"
 )
@@ -57,19 +56,77 @@ func main() {
 
 	fmt.Println("🐧 working on: ", cfg.Env)
 
-	rootCmd.AddCommand(command.ApplyCommand(cfg))
 	rootCmd.AddCommand(command.LoginCommand(cfg))
-	rootCmd.AddCommand(command.CreateCommand(cfg))
-	rootCmd.AddCommand(command.DeployCommand(cfg))
-	rootCmd.AddCommand(command.SchemaCommand(cfg))
-	rootCmd.AddCommand(command.SettingCommand(cfg))
-	rootCmd.AddCommand(command.GetCommand(cfg))
-	rootCmd.AddCommand(command.RBACCommand(cfg))
-	rootCmd.AddCommand(command.InitCommand(cfg))
-	rootCmd.AddCommand(command.SyncCommand(cfg))
+	rootCmd.AddCommand(command.EnvCommand(cfg))
+	rootCmd.AddCommand(command.ContextCommand(cfg))
+	rootCmd.AddCommand(command.ResourceCommand(cfg))
+	rootCmd.AddCommand(command.DeploymentCommand(cfg))
+	rootCmd.AddCommand(command.GatekeeperCommand(cfg))
+	rootCmd.AddCommand(command.AdminCommand(cfg))
+	rootCmd.AddCommand(command.VersionCommand(cfg, Version))
 
+	checkServerVersion(rootCmd, cfg)
+
+	// cobra already prints "Error: <message>" plus usage for any command
+	// that returns a non-nil error - just exit non-zero, don't panic (a
+	// stack trace on a mundane validation failure, like a missing flag, is
+	// exactly the confusing/unscriptable behavior this CLI overhaul fixed).
 	if err := rootCmd.Execute(); err != nil {
-		panic(err.Error())
+		os.Exit(1)
+	}
+}
+
+// exemptFromVersionCheck are top-level commands that always run regardless
+// of a version mismatch - login/env/context are the tools needed to actually
+// fix a mismatch (switch environment, refresh the manifest, re-auth), and
+// version is how you see what's mismatched in the first place. Blocking any
+// of these would be a lockout with no escape hatch.
+var exemptFromVersionCheck = map[string]bool{
+	"login":   true,
+	"env":     true,
+	"context": true,
+	"version": true,
+	"help":    true,
+}
+
+// checkServerVersion runs a pre-flight, unauthenticated version check before
+// the real command's request is sent - this has to happen BEFORE dispatch,
+// not via a response header on the real request, because by the time a
+// response is visible any mutation it performed has already happened
+// server-side. A network failure here is not fatal: the check is skipped
+// and the real command proceeds to fail or succeed on its own merits, same
+// as if this check didn't exist.
+func checkServerVersion(rootCmd *cobra.Command, cfg *command.CLIConfig) {
+	if cfg.SailorHost == "" {
+		return
+	}
+
+	cmd, _, err := rootCmd.Find(os.Args[1:])
+	if err != nil || cmd == rootCmd {
+		return
+	}
+
+	top := cmd
+	for top.Parent() != nil && top.Parent() != rootCmd {
+		top = top.Parent()
+	}
+	if exemptFromVersionCheck[top.Name()] {
+		return
+	}
+
+	serverVersion, err := command.FetchServerVersion(cfg.SailorHost)
+	if err != nil || serverVersion == "" {
+		return
+	}
+
+	breaking, message := command.CompareVersions(Version, serverVersion)
+	if message == "" {
+		return
+	}
+
+	fmt.Fprintln(os.Stderr, message)
+	if breaking {
+		os.Exit(1)
 	}
 }
 
@@ -109,7 +166,7 @@ func loadConfig(overrideEnv string) (*command.CLIConfig, error) {
 			}
 		}
 	} else {
-		fmt.Println("manifest not loaded do [ sailor apply --file ] or [ sailor apply --host ]")
+		fmt.Println("manifest not loaded, do [ sailor env load --file <path> ] or [ sailor env load --host <url> ]")
 		fmt.Println("using default environment: local")
 		config.SailorHost = "http://localhost:7766"
 		config.Env = "local"
@@ -126,53 +183,23 @@ func loadConfig(overrideEnv string) (*command.CLIConfig, error) {
 	}
 
 	if config.Manifest.Envs == nil {
-		fmt.Println("manifest not loaded do [ sailor apply --file ] or [ sailor apply --host ]")
+		fmt.Println("manifest not loaded, do [ sailor env load --file <path> ] or [ sailor env load --host <url> ]")
 		fmt.Println("using default environment: local")
 		config.SailorHost = "http://localhost:7766"
 		config.Env = "local"
 	}
 
+	if config.Tokens == nil {
+		config.Tokens = make(map[string]string)
+	}
+	config.Token = config.Tokens[config.Env]
+
 	if config.SailorHost != "" {
 		config.SailorClient = v1.CoreV1(config.SailorHost, config.Token)
 	}
 
-	// check if sailor.json is there in current path
-	if f, _ := os.Stat("./sailor.json"); f != nil {
-		b, err := os.ReadFile("./sailor.json")
-		if err != nil {
-			return nil, err
-		}
-
-		var sf types.SailorFile
-		if err := json.Unmarshal(b, &sf); err != nil {
-			return nil, err
-		}
-
-		fmt.Println("🐧 namespace: ", sf.Project.Namespace)
-		fmt.Println("🐧 app: ", sf.Project.App)
-
-		config.CwdSailorFile = sf
-	} else {
-		config.CwdSailorFile = types.SailorFile{}
-	}
-
-	// check if sailor.lock.json is there in current path
-	if f, _ := os.Stat("./sailor.lock"); f != nil {
-		b, err := os.ReadFile("./sailor.lock")
-		if err != nil {
-			return nil, err
-		}
-
-		var sf types.SailorLockFile
-		if err := json.Unmarshal(b, &sf); err != nil {
-			return nil, err
-		}
-
-		config.CwdSailorLockFile = sf
-	} else {
-		config.CwdSailorLockFile = types.SailorLockFile{
-			Environments: make(map[string]types.ResourceVersion),
-		}
+	if config.Namespace != "" && config.App != "" {
+		fmt.Println("🐧 context: ", config.Namespace+"/"+config.App)
 	}
 
 	return &config, nil

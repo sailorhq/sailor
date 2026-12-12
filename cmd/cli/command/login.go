@@ -35,11 +35,19 @@ func LoginCommand(cfg *CLIConfig) *cobra.Command {
 	var isAdmin bool
 
 	login := &cobra.Command{
-		Use:   "login",
+		Use:   "login [username]",
 		Short: "Helps you login to a Sailor Instance",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cfg.Env == "" {
-				return errors.New("env not set. do [ sailor apply $env ]")
+				return errors.New("env not set. do [ sailor env use <name> ]")
+			}
+
+			if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
+				cfg.User = args[0]
+				if err := updateUser(cfg.User, cfg.SailorRoot); err != nil {
+					return err
+				}
 			}
 
 			if oidc {
@@ -73,7 +81,7 @@ func LoginCommand(cfg *CLIConfig) *cobra.Command {
 					return err
 				}
 
-				if err = updateToken(loginResp.Token, cfg.SailorRoot); err != nil {
+				if err = updateToken(cfg.Env, loginResp.Token, cfg.SailorRoot); err != nil {
 					return err
 				}
 
@@ -92,6 +100,34 @@ func LoginCommand(cfg *CLIConfig) *cobra.Command {
 
 	login.Flags().BoolVarP(&oidc, "oidc", "", false, "use oidc flow for user authentication")
 	login.Flags().BoolVarP(&isAdmin, "admin", "", false, "use admin user as login username")
+
+	passwd := &cobra.Command{
+		Use:   "passwd",
+		Short: "Helps update password for a sailor user",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var user string
+			fmt.Print("sailor user: ")
+			fmt.Scan(&user)
+			if strings.TrimSpace(user) == "" {
+				return errors.New("user value cannot be empty")
+			}
+
+			fmt.Print("sailor pass: ")
+			bytePassword, err := term.ReadPassword(int(syscall.Stdin))
+			if err != nil {
+				return err
+			}
+
+			pass := string(bytePassword)
+			if err := cfg.SailorClient.ChangePassword(user, pass); err != nil {
+				return err
+			}
+
+			fmt.Println("\npassword updated!")
+			return nil
+		},
+	}
+	login.AddCommand(passwd)
 
 	return login
 }
@@ -123,10 +159,22 @@ func basicLoginFlow(cfg *CLIConfig, isAdmin bool) error {
 		return err
 	}
 
-	if err := updateToken(loginResp.Token, cfg.SailorRoot); err != nil {
+	if err := updateToken(cfg.Env, loginResp.Token, cfg.SailorRoot); err != nil {
 		return err
 	}
 
 	fmt.Println("\n\nlogged in as: ", user)
 	return nil
+}
+
+func updateUser(user, basePath string) error {
+	readCfg, _ := GetConfig(basePath)
+	if readCfg == nil {
+		return UpdateConfig(&CLIConfig{
+			User: user,
+		}, basePath)
+	}
+
+	readCfg.User = user
+	return UpdateConfig(readCfg, basePath)
 }

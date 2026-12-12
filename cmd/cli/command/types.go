@@ -16,7 +16,6 @@
 package command
 
 import (
-	"github.com/sailorhq/sailor/internal/types"
 	v1 "github.com/sailorhq/sailor/pkg/core/v1"
 )
 
@@ -37,17 +36,23 @@ type CLIConfig struct {
 	// SailorClient is the REST API client created with SailorHost
 	SailorClient *v1.CoreAPIClient `json:"-"`
 
-	// Token is the admin/user token fetched after logged in, it works until
-	// it expires!
-	Token string `json:"token"`
+	// Tokens maps environment name -> the login token for that environment,
+	// so switching `env use` doesn't require logging in again once you've
+	// already logged into that environment before.
+	Tokens map[string]string `json:"tokens"`
+
+	// Token is the resolved token for the CURRENT Env - a runtime
+	// convenience derived from Tokens[Env] in main.loadConfig, not itself
+	// persisted.
+	Token string `json:"-"`
 
 	// User is used for global set an email which can then be used for logging
 	// in to your sailor core server
 	User string `json:"user"`
 
-	// CwdSailorFile is the sailor file in the current working directory
-	CwdSailorFile types.SailorFile `json:"-"`
-
-	// CwdSailorLockFile is the sailor lock file in the current working directory
-	CwdSailorLockFile types.SailorLockFile `json:"-"`
+	// Namespace/App are the current project context, set via `sailor context
+	// use` - the default --namespace/--app for every resource-scoped command
+	// unless explicitly overridden.
+	Namespace string `json:"namespace"`
+	App       string `json:"app"`
 }
