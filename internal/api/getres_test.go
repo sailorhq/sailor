@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/sailorhq/sailor/internal/api"
 	"github.com/sailorhq/sailor/internal/api/handlertest"
 	"github.com/sailorhq/sailor/internal/contract"
+	"github.com/sailorhq/sailor/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -145,4 +147,42 @@ func TestGetResource_NonJSONLangIsServedVerbatim(t *testing.T) {
 
 	assert.Equal(t, yaml, string(ctx.Response.Body()),
 		"content is opaque to this endpoint regardless of Lang")
+}
+
+func TestGetResource_EncryptedServesServerDecryptedPlaintextToAppAndAuthorizedHuman(t *testing.T) {
+	c := handlertest.NewCore(t, handlertest.WithProject("payments", "checkout"))
+	c.SeedResource(t, "secrets", true)
+
+	create := c.Ctx(t, http.MethodPut, "payments", "checkout", "secrets",
+		[]byte(`{"desc":"v1","secret_data":{"db_pass":"s3cr3t"},"local_version":0}`))
+	c.CreateDeploymentHandler(create)
+	require.Equal(t, 200, create.Response.StatusCode())
+
+	deploy := c.Ctx(t, http.MethodPost, "payments", "checkout", "secrets", []byte(`{"version":"1"}`))
+	c.DeployResourceHandler(deploy)
+	require.Equal(t, 200, deploy.Response.StatusCode())
+
+	// App token scoped to this project receives server-decrypted plaintext JSON.
+	appCtx := c.CtxWithPrincipal(t, http.MethodGet, "payments", "checkout", "secrets", nil, &api.AuthPrincipal{
+		Kind:        store.AuthTokenApp,
+		ProjectKey:  c.Key(),
+		Roles:       []string{api.RoleUser},
+		AllowedApps: []string{string(c.Key())},
+	})
+	c.GetResourceHandler(appCtx)
+	require.Equal(t, 200, appCtx.Response.StatusCode())
+	assert.Equal(t, "true", string(appCtx.Response.Header.Peek("x-resource-encrypted")))
+	assert.Equal(t, "true", string(appCtx.Response.Header.Peek("x-resource-decrypted")))
+	assert.JSONEq(t, `{"db_pass":"s3cr3t"}`, string(appCtx.Response.Body()))
+
+	// Human without view_encrypted/deploy_encrypted/super:* -> 403.
+	noPermCtx := c.CtxWithPrincipal(t, http.MethodGet, "payments", "checkout", "secrets", nil, &api.AuthPrincipal{
+		Kind:        store.AuthTokenUser,
+		Email:       "viewer@sailor.local",
+		Roles:       []string{api.RoleUser},
+		Permissions: []string{api.PermViewDeploy},
+		AllowedApps: []string{string(c.Key())},
+	})
+	c.GetResourceHandler(noPermCtx)
+	assert.Equal(t, 403, noPermCtx.Response.StatusCode())
 }

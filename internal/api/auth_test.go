@@ -1,73 +1,48 @@
 package api
 
 import (
+	"context"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/internal/store/memstore"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+	"go.uber.org/zap/zaptest"
 )
 
 // ---------------------------------------------------------------------------
 // validateRBAC
 // ---------------------------------------------------------------------------
 
-// TestValidateRBAC_IsOrNotAnd documents the semantics a reader will almost
-// certainly guess wrong.
-//
-// A route declaring Permissions: [super:*, create_proj] is satisfied by
-// EITHER, not both. That is what lets the bootstrap admin (super:*) and an
-// ordinary project creator (create_proj) share one route.
 func TestValidateRBAC_IsOrNotAnd(t *testing.T) {
-	claims := jwt.MapClaims{"permissions": []any{"create_proj"}}
+	perms := []string{"create_proj"}
 
-	assert.True(t, validateRBAC(claims, "permissions", []string{"super:*", "create_proj"}),
+	assert.True(t, validateRBAC(perms, []string{"super:*", "create_proj"}),
 		"matching any one of the required permissions is enough")
-	assert.False(t, validateRBAC(claims, "permissions", []string{"super:*", "deploy"}),
+	assert.False(t, validateRBAC(perms, []string{"super:*", "deploy"}),
 		"matching none of them is a rejection")
 }
 
-// TestValidateRBAC_IsExactMatchWithNoWildcardExpansion is the behaviour that
-// makes the bootstrap admin unable to create a resource.
-//
-// "super:*" looks like a wildcard and is not treated as one: it is compared
-// as a literal string. A route asking for create_res is NOT satisfied by it,
-// and a route asking for the "user" role is NOT satisfied by "admin".
 func TestValidateRBAC_IsExactMatchWithNoWildcardExpansion(t *testing.T) {
-	admin := jwt.MapClaims{
-		"roles":       []any{"admin"},
-		"permissions": []any{"super:*"},
-	}
-
-	assert.False(t, validateRBAC(admin, "permissions", []string{"create_res"}),
+	assert.False(t, validateRBAC([]string{"super:*"}, []string{"create_res"}),
 		"super:* grants nothing by itself; it is a literal, not a wildcard")
-	assert.False(t, validateRBAC(admin, "roles", []string{"user"}),
+	assert.False(t, validateRBAC([]string{"admin"}, []string{"user"}),
 		"the admin role does not imply the user role")
 }
 
-// TestValidateRBAC_NoRequirementAlwaysPasses — an empty constraint means the
-// route asks for nothing, not that it asks for the impossible.
 func TestValidateRBAC_NoRequirementAlwaysPasses(t *testing.T) {
-	assert.True(t, validateRBAC(jwt.MapClaims{}, "roles", nil))
-	assert.True(t, validateRBAC(jwt.MapClaims{}, "roles", []string{}))
+	assert.True(t, validateRBAC(nil, nil))
+	assert.True(t, validateRBAC(nil, []string{}))
 }
 
-func TestValidateRBAC_MissingOrMalformedClaimIsRejected(t *testing.T) {
-	assert.False(t, validateRBAC(jwt.MapClaims{}, "roles", []string{"user"}),
-		"an absent claim cannot satisfy a requirement")
-	assert.False(t, validateRBAC(jwt.MapClaims{"roles": "user"}, "roles", []string{"user"}),
-		"a string where an array belongs is malformed, not a match")
-}
-
-// TestValidateRBAC_NonStringEntriesAreSkippedNotFatal — claims arrive from
-// JSON as []any, and a malformed entry must not panic the request.
-func TestValidateRBAC_NonStringEntriesAreSkippedNotFatal(t *testing.T) {
-	claims := jwt.MapClaims{"roles": []any{42, "user"}}
-	assert.True(t, validateRBAC(claims, "roles", []string{"user"}),
-		"a junk entry alongside a valid one must not prevent the match")
-
-	claims = jwt.MapClaims{"roles": []any{42, true}}
-	assert.False(t, validateRBAC(claims, "roles", []string{"user"}))
+func TestValidateRBAC_EmptyHeldIsRejected(t *testing.T) {
+	assert.False(t, validateRBAC(nil, []string{"user"}))
+	assert.False(t, validateRBAC([]string{}, []string{"user"}))
 }
 
 // ---------------------------------------------------------------------------
@@ -77,194 +52,238 @@ func TestValidateRBAC_NonStringEntriesAreSkippedNotFatal(t *testing.T) {
 func TestIsProjectAllowed(t *testing.T) {
 	tests := []struct {
 		name        string
-		allowedApps []any
+		allowedApps []string
 		projectKey  string
 		ns          string
 		want        bool
-		why         string
 	}{
 		{
 			name:        "exact project key",
-			allowedApps: []any{"payments_checkout"},
+			allowedApps: []string{"payments_checkout"},
 			projectKey:  "payments_checkout", ns: "payments",
 			want: true,
-			why:  "the common grant is one specific project",
 		},
 		{
 			name:        "different project is refused",
-			allowedApps: []any{"payments_checkout"},
+			allowedApps: []string{"payments_checkout"},
 			projectKey:  "payments_refunds", ns: "payments",
 			want: false,
-			why:  "an exact grant must not leak to a sibling app",
 		},
 		{
 			name:        "wildcard matches the project key prefix",
-			allowedApps: []any{"payments-*"},
+			allowedApps: []string{"payments-*"},
 			projectKey:  "payments-india_checkout", ns: "payments-india",
 			want: true,
 		},
 		{
 			name:        "wildcard matches the bare namespace",
-			allowedApps: []any{"payments-*"},
+			allowedApps: []string{"payments-*"},
 			projectKey:  "payments_checkout", ns: "payments",
 			want: true,
-			why: "a grant of '<ns>-*' still covers the bare namespace itself; " +
-				"the project key uses '_' so a prefix match on 'payments-' alone would miss it",
 		},
 		{
 			name:        "no grants at all",
 			allowedApps: nil,
 			projectKey:  "payments_checkout", ns: "payments",
 			want: false,
-			why:  "an absent allowed_apps claim grants nothing",
 		},
 		{
 			name:        "unrelated wildcard",
-			allowedApps: []any{"discovery-*"},
+			allowedApps: []string{"discovery-*"},
 			projectKey:  "payments_checkout", ns: "payments",
 			want: false,
-		},
-		{
-			name:        "non-string entries are skipped",
-			allowedApps: []any{42, "payments_checkout"},
-			projectKey:  "payments_checkout", ns: "payments",
-			want: true,
-			why:  "a junk entry must not prevent a valid grant from matching",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			claims := jwt.MapClaims{}
-			if tc.allowedApps != nil {
-				claims["allowed_apps"] = tc.allowedApps
-			}
-			got := isProjectAllowed(claims, tc.projectKey, tc.ns)
-			assert.Equal(t, tc.want, got, tc.why)
+			assert.Equal(t, tc.want, isProjectAllowed(tc.allowedApps, tc.projectKey, tc.ns))
 		})
 	}
 }
 
-// TestIsProjectAllowed_OnlyAStarMakesItAPrefixMatch pins the distinction
-// between the two matching modes.
-//
-// With a trailing "*" the entry is a genuine prefix pattern. WITHOUT one it
-// is compared exactly, so a grant of "payments" does NOT quietly extend to
-// every project whose key starts with those letters. Getting this backwards
-// would turn narrow grants into broad ones.
 func TestIsProjectAllowed_OnlyAStarMakesItAPrefixMatch(t *testing.T) {
-	withStar := jwt.MapClaims{"allowed_apps": []any{"payments-*"}}
-	assert.True(t, isProjectAllowed(withStar, "payments-india_checkout", "payments-india"),
-		"a trailing star makes the entry a prefix pattern")
-
-	withoutStar := jwt.MapClaims{"allowed_apps": []any{"payments"}}
-	assert.False(t, isProjectAllowed(withoutStar, "payments_checkout", "payments"),
-		"without a star the entry must match the project key exactly; prefix-matching "+
-			"here would silently widen every narrow grant")
+	assert.True(t, isProjectAllowed([]string{"payments-*"}, "payments-india_checkout", "payments-india"))
+	assert.False(t, isProjectAllowed([]string{"payments"}, "payments_checkout", "payments"))
 }
 
 // ---------------------------------------------------------------------------
-// token parsing
+// Opaque token generation & Authenticated middleware
 // ---------------------------------------------------------------------------
 
-func testSettings() Settings {
-	return Settings{
-		AccessKey: "sailor-access-key",
-		SecretKey: "secret-key",
-		TokenKey:  "token-signing-key",
-	}
+func TestGenerateOpaqueToken(t *testing.T) {
+	raw1, hash1, err := GenerateOpaqueToken(TokenPrefixUser)
+	require.NoError(t, err)
+	raw2, hash2, err := GenerateOpaqueToken(TokenPrefixUser)
+	require.NoError(t, err)
+
+	assert.True(t, strings.HasPrefix(raw1, TokenPrefixUser))
+	assert.Equal(t, HashToken(raw1), hash1)
+	assert.Len(t, hash1, 64, "SHA-256 hex digest is 64 characters")
+	assert.NotEqual(t, raw1, raw2)
+	assert.NotEqual(t, hash1, hash2)
 }
 
-func signToken(t *testing.T, claims jwt.MapClaims, key string) string {
+func newMiddlewareTestCore(t *testing.T) (*Core, store.Store) {
 	t.Helper()
-	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	s, err := tok.SignedString([]byte(key))
-	assert.NoError(t, err)
-	return s
-}
-
-func humanClaims() jwt.MapClaims {
-	return jwt.MapClaims{
-		"iss":          "sailor",
-		"sub":          "sailor-basic",
-		"aud":          "sailor",
-		"exp":          time.Now().Add(time.Hour).Unix(),
-		"iat":          time.Now().Unix(),
-		"email":        "dev@sailor.local",
-		"roles":        []any{"user"},
-		"permissions":  []any{"create_res", "create_dep", "deploy"},
-		"allowed_apps": []any{"payments_checkout"},
-		"access_key":   "sailor-access-key",
+	s := memstore.New()
+	t.Cleanup(func() { _ = s.Close() })
+	k := make([]byte, 32)
+	for i := range k {
+		k[i] = byte(i + 1)
 	}
+	c := New(s, zaptest.NewLogger(t)).WithSettings(Settings{
+		MasterKey:  k,
+		InstanceID: "inst-test",
+		HostURL:    "sailor.example.com",
+	})
+	return c, s
 }
 
-// TestParseToken_RejectsANonHMACAlgorithm is the alg-confusion guard. Without
-// the explicit method check, a token signed with "none" — or with an
-// asymmetric algorithm whose public key is guessable — would be accepted.
-func TestParseToken_RejectsANonHMACAlgorithm(t *testing.T) {
-	tok := jwt.NewWithClaims(jwt.SigningMethodNone, humanClaims())
-	s, err := tok.SignedString(jwt.UnsafeAllowNoneSignatureType)
-	assert.NoError(t, err)
+func TestAuthenticated_LiveRBACAndImmediateRevocation(t *testing.T) {
+	c, s := newMiddlewareTestCore(t)
 
-	_, err = parseToken(s, testSettings())
-	assert.Error(t, err, "an unsigned token must never be accepted")
+	raw, hash, err := GenerateOpaqueToken(TokenPrefixUser)
+	require.NoError(t, err)
+
+	require.NoError(t, s.Begin(context.Background(), func(tx store.Tx) error {
+		if err := tx.PutUser(store.User{
+			Email:       "dev@sailor.local",
+			Username:    "dev@sailor.local",
+			Roles:       []string{RoleUser},
+			Permissions: []string{PermDeploy},
+			AllowedApps: []string{"payments_checkout"},
+		}); err != nil {
+			return err
+		}
+		return tx.PutAuthToken(store.AuthToken{
+			ID:        "usrtok-1",
+			TokenHash: hash,
+			Kind:      store.AuthTokenUser,
+			UserEmail: "dev@sailor.local",
+			CreatedAt: time.Now().UTC(),
+			ExpiresAt: time.Now().UTC().Add(time.Hour),
+		})
+	}))
+
+	handler := c.Authenticated(func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(http.StatusOK)
+	}, RBACConstraints{
+		Roles:       []string{RoleUser},
+		Permissions: []string{PermDeploy},
+	})
+
+	call := func() int {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(http.MethodPost)
+		ctx.Request.Header.Set("x-token", raw)
+		ctx.SetUserValue("namespace", "payments")
+		ctx.SetUserValue("app", "checkout")
+		handler(ctx)
+		return ctx.Response.StatusCode()
+	}
+
+	assert.Equal(t, http.StatusOK, call())
+
+	// Remove deploy permission from live DB without re-issuing token.
+	require.NoError(t, s.Begin(context.Background(), func(tx store.Tx) error {
+		u, err := tx.GetUser("dev@sailor.local")
+		if err != nil {
+			return err
+		}
+		u.Permissions = nil
+		return tx.PutUser(u)
+	}))
+	assert.Equal(t, http.StatusForbidden, call(),
+		"live RBAC check must reject immediately after permission removal")
+
+	// Restore permission, then revoke token.
+	require.NoError(t, s.Begin(context.Background(), func(tx store.Tx) error {
+		u, err := tx.GetUser("dev@sailor.local")
+		if err != nil {
+			return err
+		}
+		u.Permissions = []string{PermDeploy}
+		if err := tx.PutUser(u); err != nil {
+			return err
+		}
+		return tx.RevokeAuthToken("usrtok-1")
+	}))
+	assert.Equal(t, http.StatusUnauthorized, call(),
+		"revoked opaque token must be rejected immediately")
 }
 
-func TestParseToken_RejectsAWrongSigningKey(t *testing.T) {
-	s := signToken(t, humanClaims(), "a-different-key")
-	_, err := parseToken(s, testSettings())
-	assert.Error(t, err)
+func TestAuthenticated_AppTokenStrictlyScopedToProjectAndNoPermissions(t *testing.T) {
+	c, s := newMiddlewareTestCore(t)
+
+	raw, hash, err := GenerateOpaqueToken(TokenPrefixApp)
+	require.NoError(t, err)
+
+	require.NoError(t, s.Begin(context.Background(), func(tx store.Tx) error {
+		return tx.PutAuthToken(store.AuthToken{
+			ID:         "apptok-1",
+			TokenHash:  hash,
+			Kind:       store.AuthTokenApp,
+			ProjectKey: store.NewProjectKey("payments", "checkout"),
+			CreatedAt:  time.Now().UTC(),
+			ExpiresAt:  time.Now().UTC().Add(time.Hour),
+		})
+	}))
+
+	okHandler := func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(http.StatusOK) }
+
+	// Same project, no elevated permission -> allowed.
+	resHandler := c.Authenticated(okHandler, RBACConstraints{Roles: []string{RoleUser}})
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("x-token", raw)
+	ctx.SetUserValue("namespace", "payments")
+	ctx.SetUserValue("app", "checkout")
+	resHandler(ctx)
+	assert.Equal(t, http.StatusOK, ctx.Response.StatusCode())
+
+	// Different project -> forbidden.
+	ctxOther := &fasthttp.RequestCtx{}
+	ctxOther.Request.Header.Set("x-token", raw)
+	ctxOther.SetUserValue("namespace", "payments")
+	ctxOther.SetUserValue("app", "refunds")
+	resHandler(ctxOther)
+	assert.Equal(t, http.StatusForbidden, ctxOther.Response.StatusCode())
+
+	// Same project, route requiring elevated permission -> forbidden.
+	permHandler := c.Authenticated(okHandler, RBACConstraints{
+		Roles:       []string{RoleUser},
+		Permissions: []string{PermDeploy},
+	})
+	ctxPerm := &fasthttp.RequestCtx{}
+	ctxPerm.Request.Header.Set("x-token", raw)
+	ctxPerm.SetUserValue("namespace", "payments")
+	ctxPerm.SetUserValue("app", "checkout")
+	permHandler(ctxPerm)
+	assert.Equal(t, http.StatusForbidden, ctxPerm.Response.StatusCode())
+
+	// Non-project route -> forbidden.
+	ctxGlobal := &fasthttp.RequestCtx{}
+	ctxGlobal.Request.Header.Set("x-token", raw)
+	resHandler(ctxGlobal)
+	assert.Equal(t, http.StatusForbidden, ctxGlobal.Response.StatusCode())
 }
 
-func TestParseToken_RejectsAnExpiredToken(t *testing.T) {
-	claims := humanClaims()
-	claims["exp"] = time.Now().Add(-time.Hour).Unix()
+func TestClientCallable_RejectsUnauthenticatedEvenWhenProjectDoesNotExist(t *testing.T) {
+	c, _ := newMiddlewareTestCore(t)
 
-	_, err := parseToken(signToken(t, claims, testSettings().TokenKey), testSettings())
-	assert.Error(t, err, "expiry is enforced by the parser")
-}
+	called := false
+	h := c.ClientCallable(func(ctx *fasthttp.RequestCtx) {
+		called = true
+		ctx.SetStatusCode(http.StatusNotFound)
+	})
 
-func TestParseToken_AcceptsAValidToken(t *testing.T) {
-	claims, err := parseToken(signToken(t, humanClaims(), testSettings().TokenKey), testSettings())
-	assert.NoError(t, err)
-	assert.Equal(t, "dev@sailor.local", claims["email"])
-}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(http.MethodGet)
+	ctx.SetUserValue("namespace", "nonexistent")
+	ctx.SetUserValue("app", "ghost")
+	ctx.SetUserValue("name", "config")
+	h(ctx)
 
-// ---------------------------------------------------------------------------
-// claim checks
-// ---------------------------------------------------------------------------
-
-// TestCheckIssuer_RejectsAForeignIssuer — a token signed with the same key by
-// some other system is cryptographically valid and still must not be honoured.
-func TestCheckIssuer_RejectsAForeignIssuer(t *testing.T) {
-	assert.NoError(t, checkIssuer(jwt.MapClaims{"iss": "sailor"}))
-	assert.Error(t, checkIssuer(jwt.MapClaims{"iss": "someone-else"}))
-	assert.Error(t, checkIssuer(jwt.MapClaims{}), "an absent issuer is not trusted")
-}
-
-// TestCheckAccessKey_OnlyAppliesWhenTheClaimIsPresent captures a subtlety: app
-// tokens deliberately carry NO access_key claim, because embedding it would
-// hand out the instance's master key in a base64-decodable payload. So the
-// check is "if present, it must match" rather than "must be present".
-func TestCheckAccessKey_OnlyAppliesWhenTheClaimIsPresent(t *testing.T) {
-	s := testSettings()
-
-	assert.NoError(t, checkAccessKey(jwt.MapClaims{"access_key": s.AccessKey}, s))
-	assert.Error(t, checkAccessKey(jwt.MapClaims{"access_key": "someone-elses-key"}, s))
-	assert.NoError(t, checkAccessKey(jwt.MapClaims{}, s),
-		"an app token carries no access_key and must still be accepted here")
-}
-
-func TestIsAppToken(t *testing.T) {
-	assert.True(t, isAppToken(jwt.MapClaims{"sub": "sailor-app"}))
-	assert.False(t, isAppToken(jwt.MapClaims{"sub": "sailor-basic"}))
-	assert.False(t, isAppToken(jwt.MapClaims{}))
-}
-
-// TestEmailFrom_ToleratesAnAbsentClaim — app tokens carry no email, and a
-// plain type assertion here would panic on every app-token request.
-func TestEmailFrom_ToleratesAnAbsentClaim(t *testing.T) {
-	assert.Equal(t, "dev@sailor.local", emailFrom(jwt.MapClaims{"email": "dev@sailor.local"}))
-	assert.Equal(t, "", emailFrom(jwt.MapClaims{}), "must not panic on an app token")
-	assert.Equal(t, "", emailFrom(jwt.MapClaims{"email": 42}))
+	assert.False(t, called, "handler must never run before authentication")
+	assert.Equal(t, http.StatusUnauthorized, ctx.Response.StatusCode())
 }

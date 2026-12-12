@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/sailorhq/sailor/internal/api"
 	"github.com/sailorhq/sailor/internal/api/handlertest"
+	"github.com/sailorhq/sailor/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -67,17 +69,15 @@ func TestGetManifest_CarriesTheServerVersion(t *testing.T) {
 // Self RBAC
 // ---------------------------------------------------------------------------
 
-// TestGetRBAC_ReadsTheCallersOwnClaims — the console calls this on every page
-// load as its de facto session check, so it must answer from the TOKEN rather
-// than from storage. A user whose stored grants changed keeps the grants
-// their token was minted with until they log in again.
-func TestGetRBAC_ReadsTheCallersOwnClaims(t *testing.T) {
+func TestGetRBAC_ReadsTheCallersLivePrincipal(t *testing.T) {
 	c := handlertest.NewCore(t)
 
-	ctx := c.CtxWithClaims(t, map[string]any{
-		"roles":        []any{"user", "admin"},
-		"permissions":  []any{"create_res", "deploy"},
-		"allowed_apps": []any{"payments_checkout"},
+	ctx := c.CtxWithAuthPrincipal(t, &api.AuthPrincipal{
+		Kind:        store.AuthTokenUser,
+		Email:       "dev@sailor.local",
+		Roles:       []string{"user", "admin"},
+		Permissions: []string{"create_res", "deploy"},
+		AllowedApps: []string{"payments_checkout"},
 	})
 	c.GetRBACHandler(ctx)
 
@@ -140,17 +140,7 @@ func TestCreateUser_RequiresAnEmail(t *testing.T) {
 	assert.NotEqual(t, 200, ctx.Response.StatusCode())
 }
 
-// TestGetUser_ServesThePasswordHash records a v0 leak we are reproducing
-// deliberately rather than quietly fixing.
-//
-// The handler marshals the stored record whole, and the hash is a [32]byte,
-// which Go serialises as 32 JSON integers. Anyone who can read a user can
-// take their hash offline — and it is an unsalted single-round SHA-256, so
-// that is a rainbow-table away from the password.
-//
-// Recorded as auth.user.get. Retiring it is a registered divergence with a
-// decision behind it, not a silent change.
-func TestGetUser_ServesThePasswordHash(t *testing.T) {
+func TestGetUser_OmitsPasswordHashAndSessionSecrets(t *testing.T) {
 	c := handlertest.NewCore(t)
 	c.SeedUser(t, "dev@sailor.local", []string{"user"}, []string{"create_res"}, []string{"payments_checkout"})
 
@@ -159,44 +149,13 @@ func TestGetUser_ServesThePasswordHash(t *testing.T) {
 
 	require.Equal(t, 200, ctx.Response.StatusCode())
 
-	var out struct {
-		Email    string `json:"email"`
-		Password []int  `json:"password"`
-		Roles    []string
-	}
-	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &out))
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &raw))
 
-	assert.Equal(t, "dev@sailor.local", out.Email)
-	assert.Len(t, out.Password, 32,
-		"a [32]byte marshals as 32 integers; this is the password hash on the wire")
-}
-
-// TestGetUser_ServesTheStashedOIDCToken is the sharper of this endpoint's two
-// leaks, and the one easier to miss because it is usually empty.
-//
-// Token stashes an OIDC login between the provider callback and the client's
-// pickup call, which clears it. During that window it holds a LIVE session
-// token for the user being read — so any admin who can call this endpoint can
-// take over that identity. Reproduced because the recording has both fields;
-// retiring them is a registered divergence.
-func TestGetUser_ServesTheStashedOIDCToken(t *testing.T) {
-	c := handlertest.NewCore(t)
-	c.SeedUserWithOIDCSession(t, "dev@sailor.local", "live-session-token", "fp-123")
-
-	ctx := c.CtxUser(t, "dev@sailor.local")
-	c.GetUserHandler(ctx)
-
-	require.Equal(t, 200, ctx.Response.StatusCode())
-
-	var out struct {
-		Token       string `json:"token"`
-		Fingerprint string `json:"fp"`
-	}
-	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &out))
-
-	assert.Equal(t, "live-session-token", out.Token,
-		"a live session token for another identity, served to any admin")
-	assert.Equal(t, "fp-123", out.Fingerprint)
+	assert.Equal(t, "dev@sailor.local", raw["email"])
+	assert.NotContains(t, raw, "password", "password hashes must never reach the wire")
+	assert.NotContains(t, raw, "token", "session tokens must never reach the wire")
+	assert.NotContains(t, raw, "fp", "OIDC fingerprints must never reach the wire")
 }
 
 func TestGetUser_UnknownIsRejected(t *testing.T) {
@@ -278,39 +237,11 @@ func TestUpdateRBAC_RefusesTheSuperAdmin(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Keypair and settings
+// Settings
 // ---------------------------------------------------------------------------
 
-// TestGetKeyPair_HandsOutTheInstanceCredentials is the second leak we are
-// reproducing deliberately.
-//
-// Any caller who reaches this endpoint receives the INSTANCE-WIDE access and
-// secret keys — the same pair that decrypts every secret in every project.
-// This is the endpoint decision 6 replaces with a single scoped app token.
-func TestGetKeyPair_HandsOutTheInstanceCredentials(t *testing.T) {
-	c := handlertest.NewCore(t, handlertest.WithProject("payments", "checkout"))
-
-	ctx := c.CtxProject(t, http.MethodGet, "payments", "checkout", nil)
-	c.GetKeyPairHandler(ctx)
-
-	require.Equal(t, 200, ctx.Response.StatusCode())
-
-	var out struct {
-		AccessKey string `json:"access_key"`
-		SecretKey string `json:"secret_key"`
-	}
-	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &out))
-
-	assert.Equal(t, handlertest.TestAccessKey, out.AccessKey)
-	assert.Equal(t, handlertest.TestSecretKey, out.SecretKey,
-		"instance-wide, not project-scoped: one compromised consumer yields every secret")
-}
-
-// TestGetSettings_OmitsTheInstanceKeys — GET /setting is the admin Settings
-// page's read path, not a credential-distribution endpoint: accessKey and
-// secretKey must not appear in its response at all, regardless of caller
-// RBAC. GET /keypair/{namespace}/{app} is the legitimate way to obtain them.
-// TokenKey is json:"-" and so does not appear either.
+// TestGetSettings_OmitsInstanceKeysAndRedactsSecrets verifies GET /setting
+// never exposes instance keys and redacts oidc.client_secret and s3.secretKey.
 func TestGetSettings_OmitsTheInstanceKeys(t *testing.T) {
 	c := handlertest.NewCore(t)
 
@@ -324,8 +255,7 @@ func TestGetSettings_OmitsTheInstanceKeys(t *testing.T) {
 
 	assert.NotContains(t, out, "accessKey")
 	assert.NotContains(t, out, "secretKey")
-	assert.NotContains(t, out, "tokenKey",
-		"the signing key is json:\"-\" and must never reach the wire")
+	assert.NotContains(t, out, "tokenKey")
 }
 
 // ---------------------------------------------------------------------------

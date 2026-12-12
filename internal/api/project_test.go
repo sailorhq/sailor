@@ -1,12 +1,15 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/sailorhq/sailor/internal/api"
 	"github.com/sailorhq/sailor/internal/api/handlertest"
+	"github.com/sailorhq/sailor/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,10 +46,9 @@ func TestCreateProject_ReturnsKeyURIAndADefaultAppToken(t *testing.T) {
 		"the id doubles as the JWT jti and the revocation key")
 }
 
-// TestCreateProject_SailorURIEmbedsTheInstanceCredentials records what this
-// endpoint actually hands out. The URI is the connection string the SDK
-// consumes, and it carries the instance access and secret keys in the clear.
-func TestCreateProject_SailorURIEmbedsTheInstanceCredentials(t *testing.T) {
+// TestCreateProject_SailorURIIsCredentialLess verifies that sailor_uri carries
+// only host/ns/app and zero master keys or credentials.
+func TestCreateProject_SailorURIIsCredentialLess(t *testing.T) {
 	c := handlertest.NewCore(t)
 
 	ctx := c.CtxProject(t, http.MethodPut, "payments", "checkout", nil)
@@ -58,11 +60,8 @@ func TestCreateProject_SailorURIEmbedsTheInstanceCredentials(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &out))
 
-	assert.Equal(t,
-		"sailor://"+handlertest.TestAccessKey+":"+handlertest.TestSecretKey+
-			"@sailor.example.com/payments/checkout",
-		out.SailorURI,
-		"the SDK parses this exact shape; sailor-go's parseURI requires both credentials")
+	assert.Equal(t, "sailor://sailor.example.com/payments/checkout", out.SailorURI)
+	assert.NotContains(t, out.SailorURI, "@")
 }
 
 func TestCreateProject_DuplicateIsRejected(t *testing.T) {
@@ -139,9 +138,32 @@ func TestGetProjects_ListsEveryProject(t *testing.T) {
 	require.Len(t, out, 2)
 	assert.Equal(t, "checkout", out[0].App, "sorted, so the response is stable between calls")
 	assert.Equal(t, "refunds", out[1].App)
-	assert.Contains(t, out[0].SailorURI, "sailor://",
-		"every entry carries a connection URI, so this endpoint hands out "+
-			"instance credentials to anyone who can call it")
+	assert.Contains(t, out[0].SailorURI, "sailor://")
+	assert.NotContains(t, out[0].SailorURI, "@", "sailor_uri must never contain credentials")
+}
+
+func TestGetProjects_FiltersByAllowedAppsForNonSuperAdmin(t *testing.T) {
+	c := handlertest.NewCore(t,
+		handlertest.WithProject("payments", "checkout"),
+		handlertest.WithProject("payments", "refunds"),
+		handlertest.WithProject("billing", "invoices"))
+
+	ctx := c.CtxWithAuthPrincipal(t, &api.AuthPrincipal{
+		Kind:        store.AuthTokenUser,
+		Email:       "dev@sailor.local",
+		Roles:       []string{api.RoleUser},
+		AllowedApps: []string{"payments_checkout"},
+	})
+	c.GetProjectsHandler(ctx)
+	require.Equal(t, 200, ctx.Response.StatusCode())
+
+	var out []struct {
+		Ns  string `json:"ns"`
+		App string `json:"app"`
+	}
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &out))
+	require.Len(t, out, 1)
+	assert.Equal(t, "checkout", out[0].App)
 }
 
 func TestGetProjects_EmptyIsAnArrayNotNull(t *testing.T) {
@@ -187,7 +209,7 @@ func TestGetResourceList_NoResourcesIsAnArrayNotNull(t *testing.T) {
 // App tokens
 // ---------------------------------------------------------------------------
 
-func TestCreateAppToken_ReturnsTheSignedToken(t *testing.T) {
+func TestCreateAppToken_ReturnsOpaqueTokenOnceAndStoresHash(t *testing.T) {
 	c := handlertest.NewCore(t, handlertest.WithProject("payments", "checkout"))
 
 	ctx := c.CtxProject(t, http.MethodPut, "payments", "checkout", []byte(`{"note":"ci"}`))
@@ -205,45 +227,20 @@ func TestCreateAppToken_ReturnsTheSignedToken(t *testing.T) {
 
 	assert.Equal(t, "ci", out.Note)
 	assert.False(t, out.Revoked)
-	assert.NotEmpty(t, out.Token)
-	assert.Equal(t, 3, len(strings.Split(out.Token, ".")),
-		"a JWT, which the CLI stores and the admission webhook injects")
+	assert.True(t, strings.HasPrefix(out.Token, api.TokenPrefixApp),
+		"app tokens must be opaque slr_app_ tokens, not JWTs")
+
+	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
+		tok, err := tx.GetAuthTokenByHash(api.HashToken(out.Token))
+		require.NoError(t, err)
+		assert.Equal(t, out.ID, tok.ID)
+		assert.Equal(t, store.AuthTokenApp, tok.Kind)
+		assert.Equal(t, store.NewProjectKey("payments", "checkout"), tok.ProjectKey)
+		return nil
+	}))
 }
 
-// TestAppToken_CarriesNoAccessKeyClaim is a security property v0 got right
-// and v1 must not lose.
-//
-// A JWT payload is plainly base64-decodable by anyone holding the token, so
-// embedding the instance access/secret keys there would hand out the master
-// credentials permanently and un-revocably. Human tokens do carry them; app
-// tokens deliberately do not, and fetch key material separately instead.
-func TestAppToken_CarriesNoAccessKeyClaim(t *testing.T) {
-	c := handlertest.NewCore(t, handlertest.WithProject("payments", "checkout"))
-
-	ctx := c.CtxProject(t, http.MethodPut, "payments", "checkout", []byte(`{"note":"ci"}`))
-	c.CreateAppTokenHandler(ctx)
-	require.Equal(t, 200, ctx.Response.StatusCode())
-
-	var out struct {
-		Token string `json:"token"`
-	}
-	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &out))
-
-	claims := handlertest.DecodeJWTPayload(t, out.Token)
-
-	assert.NotContains(t, claims, "access_key",
-		"an app token must never embed the instance master key")
-	assert.NotContains(t, claims, "secret_key")
-	assert.Equal(t, "sailor-app", claims["sub"], "the subject is how the middleware spots it")
-	assert.NotEmpty(t, claims["jti"], "the jti is the revocation key")
-	assert.Equal(t, []any{"payments_checkout"}, claims["allowed_apps"],
-		"scoped to exactly one project")
-}
-
-// TestListAppTokens_ReturnsTheTokenStringAgain records a v0 behaviour that
-// contradicts its own UX copy. Both the CLI and the console tell the user the
-// token is shown once; the list endpoint hands it back on every call.
-func TestListAppTokens_ReturnsTheTokenStringAgain(t *testing.T) {
+func TestListAppTokens_NeverReturnsRawTokenString(t *testing.T) {
 	c := handlertest.NewCore(t, handlertest.WithProject("payments", "checkout"))
 
 	create := c.CtxProject(t, http.MethodPut, "payments", "checkout", []byte(`{"note":"ci"}`))
@@ -254,15 +251,12 @@ func TestListAppTokens_ReturnsTheTokenStringAgain(t *testing.T) {
 	c.ListAppTokensHandler(list)
 	require.Equal(t, 200, list.Response.StatusCode())
 
-	var out []struct {
-		Note  string `json:"note"`
-		Token string `json:"token"`
-	}
+	var out []map[string]any
 	require.NoError(t, json.Unmarshal(list.Response.Body(), &out))
 
 	require.Len(t, out, 1)
-	assert.NotEmpty(t, out[0].Token,
-		"'shown once' is what both clients say; the API does not honour it")
+	assert.Equal(t, "ci", out[0]["note"])
+	assert.NotContains(t, out[0], "token", "raw app tokens must never be returned on list")
 }
 
 func TestListAppTokens_EmptyIsAnArrayNotNull(t *testing.T) {
@@ -281,13 +275,22 @@ func TestRevokeAppToken_MarksItRevokedAndKeepsTheRecord(t *testing.T) {
 	create := c.CtxProject(t, http.MethodPut, "payments", "checkout", []byte(`{"note":"ci"}`))
 	c.CreateAppTokenHandler(create)
 	var created struct {
-		ID string `json:"id"`
+		ID    string `json:"id"`
+		Token string `json:"token"`
 	}
 	require.NoError(t, json.Unmarshal(create.Response.Body(), &created))
 
 	revoke := c.CtxAppToken(t, "payments", "checkout", created.ID)
 	c.RevokeAppTokenHandler(revoke)
 	require.Equal(t, 200, revoke.Response.StatusCode())
+
+	// Also verify auth_token entry is marked revoked.
+	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
+		tok, err := tx.GetAuthTokenByHash(api.HashToken(created.Token))
+		require.NoError(t, err)
+		assert.True(t, tok.Revoked, "revoking app token must immediately revoke auth_token")
+		return nil
+	}))
 
 	list := c.CtxProject(t, http.MethodGet, "payments", "checkout", nil)
 	c.ListAppTokensHandler(list)

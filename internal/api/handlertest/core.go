@@ -31,20 +31,16 @@ package handlertest
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/sailorhq/sailor/internal/api"
 	"github.com/sailorhq/sailor/internal/deploy"
 	"github.com/sailorhq/sailor/internal/signal"
 	"github.com/sailorhq/sailor/internal/store"
 	"github.com/sailorhq/sailor/internal/store/memstore"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap/zaptest"
@@ -103,10 +99,9 @@ func NewCore(t *testing.T, opts ...Option) *TestCore {
 
 	tc := &TestCore{
 		Core: api.New(s, zaptest.NewLogger(t)).WithSettings(api.Settings{
-			AccessKey: TestAccessKey,
-			SecretKey: TestSecretKey,
-			TokenKey:  TestTokenKey,
-			HostURL:   TestHostURL,
+			MasterKey:  TestMasterKey(),
+			InstanceID: TestInstanceID,
+			HostURL:    TestHostURL,
 		}).WithVersion(cfg.version).WithPlugManager(cfg.plugs),
 		Store: s,
 		Ns:    cfg.ns,
@@ -131,13 +126,37 @@ func NewCore(t *testing.T, opts ...Option) *TestCore {
 // Key is the fixture project's key.
 func (c *TestCore) Key() store.ProjectKey { return store.NewProjectKey(c.Ns, c.App) }
 
+// DefaultTestPrincipal returns a full-privilege human principal attached to
+// direct handler test contexts by default so handler tests focus on handler
+// logic unless they explicitly override the principal to test RBAC denials.
+func DefaultTestPrincipal() *api.AuthPrincipal {
+	return &api.AuthPrincipal{
+		TokenID: "test-tok",
+		Kind:    store.AuthTokenUser,
+		Email:   "tester@sailor.local",
+		Roles:   []string{api.RoleAdmin, api.RoleUser},
+		Permissions: []string{
+			api.PermSuperAdmin,
+			api.PermCreateProject,
+			api.PermCreateResource,
+			api.PermCreateDeployment,
+			api.PermViewDeploy,
+			api.PermDeploy,
+			api.PermViewSetting,
+			api.PermEditSetting,
+			api.PermViewGatekeeper,
+			api.PermEditGatekeeper,
+			api.PermEditSignal,
+			api.PermCreateEncrypted,
+			api.PermDeployEncrypted,
+			api.PermViewEncrypted,
+		},
+		AllowedApps: []string{"*"},
+	}
+}
+
 // Ctx builds a fasthttp request context with the path values the router would
-// have set.
-//
-// Like v0's newLifecycleCtx it addresses a handler directly, bypassing
-// routing and auth. Those are tested where they live; mixing them in here
-// would make every lifecycle test depend on token plumbing it does not care
-// about.
+// have set and a default authenticated principal.
 func (c *TestCore) Ctx(t *testing.T, method, ns, app, name string, body []byte) *fasthttp.RequestCtx {
 	t.Helper()
 
@@ -149,6 +168,15 @@ func (c *TestCore) Ctx(t *testing.T, method, ns, app, name string, body []byte) 
 	ctx.SetUserValue("namespace", ns)
 	ctx.SetUserValue("app", app)
 	ctx.SetUserValue("name", name)
+	ctx.SetUserValue(api.PrincipalUserValue, DefaultTestPrincipal())
+	return ctx
+}
+
+// CtxWithPrincipal builds a resource request context with a specific principal.
+func (c *TestCore) CtxWithPrincipal(t *testing.T, method, ns, app, name string, body []byte, p *api.AuthPrincipal) *fasthttp.RequestCtx {
+	t.Helper()
+	ctx := c.Ctx(t, method, ns, app, name, body)
+	ctx.SetUserValue(api.PrincipalUserValue, p)
 	return ctx
 }
 
@@ -251,14 +279,20 @@ func (c *TestCore) SeedGatekeeperScript(t *testing.T, name, script string) {
 	}))
 }
 
-// Test instance credentials. Fixed values so a test can assert on the exact
-// sailor_uri the SDK will parse.
+// Test instance settings. Deterministic 32-byte master key for unit tests.
 const (
-	TestAccessKey = "sailor-test-access"
-	TestSecretKey = "sailor-test-secret"
-	TestTokenKey  = "sailor-test-token"
-	TestHostURL   = "sailor.example.com"
+	TestInstanceID = "inst-test-0001"
+	TestHostURL    = "sailor.example.com"
 )
+
+// TestMasterKey returns a deterministic 32-byte master key for tests.
+func TestMasterKey() []byte {
+	k := make([]byte, 32)
+	for i := range k {
+		k[i] = byte(i + 1)
+	}
+	return k
+}
 
 // CtxProject builds a context for a project-scoped route, which addresses
 // {namespace}/{app} with no resource name.
@@ -272,6 +306,7 @@ func (c *TestCore) CtxProject(t *testing.T, method, ns, app string, body []byte)
 	}
 	ctx.SetUserValue("namespace", ns)
 	ctx.SetUserValue("app", app)
+	ctx.SetUserValue(api.PrincipalUserValue, DefaultTestPrincipal())
 	return ctx
 }
 
@@ -283,6 +318,7 @@ func (c *TestCore) CtxProjectKey(t *testing.T, method, projectKey string) *fasth
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(method)
 	ctx.SetUserValue("projectKey", projectKey)
+	ctx.SetUserValue(api.PrincipalUserValue, DefaultTestPrincipal())
 	return ctx
 }
 
@@ -295,38 +331,18 @@ func (c *TestCore) CtxAppToken(t *testing.T, ns, app, id string) *fasthttp.Reque
 	return ctx
 }
 
-// DecodeJWTPayload decodes a JWT's claims WITHOUT verifying the signature.
-//
-// Unverified on purpose: the point is to demonstrate that anyone holding a
-// token can read its payload offline, which is exactly why an app token must
-// not carry the instance master key.
-func DecodeJWTPayload(t *testing.T, token string) map[string]any {
-	t.Helper()
-
-	parts := strings.Split(token, ".")
-	require.Len(t, parts, 3, "a JWT has three segments")
-
-	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
-	require.NoError(t, err)
-
-	var claims map[string]any
-	require.NoError(t, json.Unmarshal(raw, &claims))
-	return claims
-}
-
 // WithVersion sets the server build version the manifest reports.
 func WithVersion(v string) Option {
 	return func(c *config) { c.version = v }
 }
 
-// CtxWithClaims builds a context carrying pre-authenticated claims, as the
-// Authenticated middleware would have set them.
-func (c *TestCore) CtxWithClaims(t *testing.T, claims map[string]any) *fasthttp.RequestCtx {
+// CtxWithAuthPrincipal builds a GET context carrying an explicit *api.AuthPrincipal.
+func (c *TestCore) CtxWithAuthPrincipal(t *testing.T, p *api.AuthPrincipal) *fasthttp.RequestCtx {
 	t.Helper()
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("GET")
-	ctx.SetUserValue(api.ClaimsUserValue, jwt.MapClaims(claims))
+	ctx.SetUserValue(api.PrincipalUserValue, p)
 	return ctx
 }
 
@@ -337,6 +353,7 @@ func (c *TestCore) CtxUser(t *testing.T, email string) *fasthttp.RequestCtx {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("GET")
 	ctx.SetUserValue("user", email)
+	ctx.SetUserValue(api.PrincipalUserValue, DefaultTestPrincipal())
 	return ctx
 }
 
@@ -349,6 +366,7 @@ func (c *TestCore) CtxRBAC(t *testing.T, email string, body []byte) *fasthttp.Re
 	ctx.Request.Header.SetMethod("POST")
 	ctx.Request.SetBody(body)
 	ctx.Request.SetRequestURI("/api/v1/auth/rbac?user=" + email)
+	ctx.SetUserValue(api.PrincipalUserValue, DefaultTestPrincipal())
 	return ctx
 }
 
@@ -359,17 +377,36 @@ func (c *TestCore) CtxAudit(t *testing.T, n int) *fasthttp.RequestCtx {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("GET")
 	ctx.Request.SetRequestURI("/api/v1/audit?n=" + strconv.Itoa(n))
+	ctx.SetUserValue(api.PrincipalUserValue, DefaultTestPrincipal())
 	return ctx
 }
 
-// SeedUser creates a user directly.
+// SeedUser creates a user with an Argon2id-hashed password ("seeded").
 func (c *TestCore) SeedUser(t *testing.T, email string, roles, perms, apps []string) {
+	t.Helper()
+	hash, err := vault.HashPassword("seeded")
+	require.NoError(t, err)
+	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
+		return tx.PutUser(store.User{
+			Email:          email,
+			Username:       email,
+			PasswordArgon2: hash,
+			Roles:          roles,
+			Permissions:    perms,
+			AllowedApps:    apps,
+		})
+	}))
+}
+
+// SeedLegacySHA256User creates a user with only a legacy unsalted SHA-256
+// password hash, for testing transparent first-login Argon2id upgrades.
+func (c *TestCore) SeedLegacySHA256User(t *testing.T, email, password string, roles, perms, apps []string) {
 	t.Helper()
 	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
 		return tx.PutUser(store.User{
 			Email:        email,
 			Username:     email,
-			PasswordHash: sha256.Sum256([]byte("seeded")),
+			PasswordHash: sha256.Sum256([]byte(password)),
 			Roles:        roles,
 			Permissions:  perms,
 			AllowedApps:  apps,
@@ -377,20 +414,51 @@ func (c *TestCore) SeedUser(t *testing.T, email string, roles, perms, apps []str
 	}))
 }
 
-// SeedUserWithOIDCSession creates a user mid-OIDC-login, with its session
-// token stashed on the record as the callback leaves it.
-func (c *TestCore) SeedUserWithOIDCSession(t *testing.T, email, token, fp string) {
+// SeedUserToken mints and persists an opaque user token in auth_token.
+func (c *TestCore) SeedUserToken(t *testing.T, email string, expiresAt time.Time) (id, raw string) {
 	t.Helper()
+	raw, hash, err := api.GenerateOpaqueToken(api.TokenPrefixUser)
+	require.NoError(t, err)
+	id = "usrtok-" + hash[:16]
 	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
-		return tx.PutUser(store.User{
-			Email:        email,
-			Username:     email,
-			PasswordHash: sha256.Sum256([]byte("seeded")),
-			Roles:        []string{"user"},
-			Token:        token,
-			Fingerprint:  fp,
+		return tx.PutAuthToken(store.AuthToken{
+			ID:        id,
+			TokenHash: hash,
+			Kind:      store.AuthTokenUser,
+			UserEmail: email,
+			CreatedAt: time.Now().UTC(),
+			ExpiresAt: expiresAt,
 		})
 	}))
+	return id, raw
+}
+
+// SeedAppToken mints and persists an opaque project-scoped app token.
+func (c *TestCore) SeedAppToken(t *testing.T, key store.ProjectKey, expiresAt time.Time) (id, raw string) {
+	t.Helper()
+	raw, hash, err := api.GenerateOpaqueToken(api.TokenPrefixApp)
+	require.NoError(t, err)
+	id = "apptok-" + hash[:16]
+	now := time.Now().UTC()
+	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
+		if err := tx.PutAuthToken(store.AuthToken{
+			ID:         id,
+			TokenHash:  hash,
+			Kind:       store.AuthTokenApp,
+			ProjectKey: key,
+			CreatedAt:  now,
+			ExpiresAt:  expiresAt,
+		}); err != nil {
+			return err
+		}
+		return tx.PutAppToken(key, store.AppToken{
+			ID:        id,
+			TokenHash: hash,
+			CreatedAt: now,
+			ExpiresAt: expiresAt,
+		})
+	}))
+	return id, raw
 }
 
 // ReadUser reads a user back.

@@ -27,6 +27,7 @@ import (
 
 	plugrpc "github.com/sailorhq/plug/sdk/proto"
 	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/valyala/fasthttp"
 )
 
@@ -181,7 +182,15 @@ func (c *Core) ListConsumersHandler(ctx *fasthttp.RequestCtx) {
 			if err != nil {
 				return err
 			}
-			activeDigest = release.ContentDigest
+			if resource.Encrypted {
+				plain, decErr := vault.OpenScoped(c.settings.MasterKey, SecretScope(p.ProjectKey, p.ResourceName), release.Content)
+				if decErr != nil {
+					return decErr
+				}
+				activeDigest = store.Digest(plain)
+			} else {
+				activeDigest = release.ContentDigest
+			}
 		}
 
 		targets, err := tx.ListPublishTargets(p.ProjectKey, p.ResourceName)

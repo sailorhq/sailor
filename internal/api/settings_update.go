@@ -18,12 +18,20 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"time"
 
 	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/valyala/fasthttp"
+)
+
+const (
+	redactedSecretPlaceholder = "********"
+	settingsOIDCScope         = "settings:oidc"
+	settingsS3Scope           = "settings:s3"
 )
 
 // oidcValidation is the subset of the oidc block this handler checks.
@@ -112,14 +120,30 @@ func (c *Core) UpdateSettingsHandler(ctx *fasthttp.RequestCtx) {
 			current.Raw = map[string]any{}
 		}
 
+		prevOIDC, _ := current.Raw["oidc"].(map[string]any)
+		prevS3, _ := current.Raw["s3"].(map[string]any)
+
 		for _, key := range []string{"oidc", "s3", "rxs", "console"} {
 			var decoded any
 			if raw, ok := incoming[key]; ok {
 				_ = json.Unmarshal(raw, &decoded)
 			}
-			// Set even when absent (decoded stays nil): v0 always assigns
-			// this field from the request, so an omitted block becomes an
-			// explicit null, replacing whatever was configured before.
+			if key == "oidc" {
+				if m, ok := decoded.(map[string]any); ok {
+					if err := sealOrPreserveSettingSecret(m, prevOIDC, "client_secret", c.settings.MasterKey, settingsOIDCScope); err != nil {
+						return err
+					}
+				}
+			}
+			if key == "s3" {
+				if m, ok := decoded.(map[string]any); ok {
+					if err := sealOrPreserveSettingSecret(m, prevS3, "secretKey", c.settings.MasterKey, settingsS3Scope); err != nil {
+						return err
+					}
+				}
+			}
+			// Set even when absent (decoded stays nil): an omitted block becomes
+			// an explicit null, replacing whatever was configured before.
 			current.Raw[key] = decoded
 		}
 
@@ -137,11 +161,44 @@ func (c *Core) UpdateSettingsHandler(ctx *fasthttp.RequestCtx) {
 		})
 	})
 	if err != nil {
+		var verr *validationError
+		if errors.As(err, &verr) {
+			c.fail(ctx, http.StatusBadRequest, verr.msg)
+			return
+		}
 		c.fail(ctx, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	c.ok(ctx)
+}
+
+// sealOrPreserveSettingSecret seals a secret field in an incoming settings
+// block using the master key and scope. If the caller submits the redacted
+// placeholder ("********"), the previously persisted sealed secret is
+// preserved; if no previous secret exists, the request is rejected.
+func sealOrPreserveSettingSecret(incoming, prev map[string]any, field string, masterKey []byte, scope string) error {
+	val, _ := incoming[field].(string)
+	if val == "" {
+		return nil
+	}
+	if val == redactedSecretPlaceholder {
+		prevVal, _ := prev[field].(string)
+		if prevVal == "" {
+			return &validationError{msg: field + " is required"}
+		}
+		incoming[field] = prevVal
+		return nil
+	}
+	if vault.IsScopedEnvelope([]byte(val)) {
+		return nil
+	}
+	sealed, err := vault.SealScoped(masterKey, scope, []byte(val))
+	if err != nil {
+		return err
+	}
+	incoming[field] = string(sealed)
+	return nil
 }
 
 // UpdateManifestHandler replaces the manifest block.

@@ -17,6 +17,10 @@
 package api
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -24,178 +28,132 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/sailorhq/sailor/internal/contract"
+	"github.com/sailorhq/sailor/internal/store"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
 )
 
-// Settings are the instance-wide values authentication depends on.
-//
-// v0 keeps these in its admin database and caches them on the core. They are
-// injected here instead, so the middleware does not care where they came
-// from and can be tested without a store.
+// Settings are the instance-wide values authentication and encryption depend on.
 type Settings struct {
-	// AccessKey identifies this instance. Human tokens carry it as a claim
-	// and the middleware cross-checks it, so a token minted by a different
-	// instance is refused even when the signing key happens to match.
-	AccessKey string
-	// SecretKey is the envelope-encryption passphrase.
-	SecretKey string
-	// TokenKey signs and verifies JWTs.
-	TokenKey string
+	// MasterKey is the 32-byte server-only root key (from SAILOR_MASTER_KEY).
+	// It never leaves the server; per-resource encryption keys and OIDC state
+	// HMAC keys are derived from it via HKDF-SHA256.
+	MasterKey []byte
+	// InstanceID uniquely identifies this Sailor instance.
+	InstanceID string
 	// HostURL is the externally reachable address, embedded in the
-	// sailor:// connection URI handed to consumers.
+	// credential-less sailor:// connection URI handed to consumers.
 	HostURL string
 }
 
-// Claim and subject constants.
+// Context keys and opaque token prefixes.
 const (
-	claimsKey = "__sailor_claims"
-	emailKey  = "__sailor_email"
+	principalKey = "__sailor_principal"
+	emailKey     = "__sailor_email"
 
-	issuerSailor    = "sailor"
-	subjectAppToken = "sailor-app"
-	subjectBasic    = "sailor-basic"
-	subjectOIDC     = "sailor-oidc"
+	// PrincipalUserValue is the request-context key the Authenticated
+	// middleware stores the resolved *AuthPrincipal under. Exported so the
+	// test harness can pre-authenticate a context for direct handler tests.
+	PrincipalUserValue = principalKey
+
+	TokenPrefixUser = "slr_usr_"
+	TokenPrefixApp  = "slr_app_"
 )
 
-// HumanTokenValidity is how long a basic-auth login token stays valid.
-//
-// Long enough that a CLI user is not forced to re-authenticate constantly
-// across a multi-day workflow.
+// HumanTokenValidity is how long a user login token stays valid.
 const HumanTokenValidity = 15 * 24 * time.Hour
+
+// AuthPrincipal is the live identity attached to a request context by the
+// Authenticated middleware after verifying an opaque bearer token against the
+// store.
+type AuthPrincipal struct {
+	TokenID     string
+	Kind        store.AuthTokenKind
+	Email       string
+	ProjectKey  store.ProjectKey
+	Roles       []string
+	Permissions []string
+	AllowedApps []string
+}
 
 // RBACConstraints is what a route requires.
 //
-// Both lists are OR-matched: a caller satisfying ANY entry passes. That is
-// what lets one route serve both a super-admin and a narrowly-scoped user.
+// Both lists are OR-matched: a caller satisfying ANY entry passes.
 type RBACConstraints struct {
 	Roles       []string
 	Permissions []string
 }
 
-// parseToken verifies a token's signature and standard claims.
-func parseToken(token string, s Settings) (jwt.MapClaims, error) {
-	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) {
-		// Without this check a token using "none", or an asymmetric algorithm
-		// whose public key an attacker can supply, would be accepted. It is
-		// the single most important line in this file.
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("invalid signing method %q", t.Method.Alg())
-		}
-		return []byte(s.TokenKey), nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !parsed.Valid {
-		return nil, errors.New("token is not valid")
-	}
-
-	claims, ok := parsed.Claims.(jwt.MapClaims)
-	if !ok {
-		return nil, errors.New("token claims are not a map")
-	}
-	return claims, nil
+// SecretScope returns the canonical HKDF / AAD domain scope for a project's
+// encrypted resource. Ciphertext sealed for one project/resource cannot be
+// opened under any other scope.
+func SecretScope(key store.ProjectKey, resource string) string {
+	return "project:" + string(key) + "/resource:" + resource
 }
 
-// checkIssuer refuses a token this instance did not mint.
-func checkIssuer(claims jwt.MapClaims) error {
-	iss, err := claims.GetIssuer()
-	if err != nil || iss != issuerSailor {
-		return fmt.Errorf("unexpected issuer %q", iss)
+// GenerateOpaqueToken generates a cryptographically random 256-bit bearer
+// token with the given prefix and returns both the raw token (shown once to
+// the caller) and its hex-encoded SHA-256 hash (persisted in the store).
+func GenerateOpaqueToken(prefix string) (raw, hash string, err error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", fmt.Errorf("generating random token: %w", err)
 	}
-	return nil
+	raw = prefix + base64.RawURLEncoding.EncodeToString(buf)
+	return raw, HashToken(raw), nil
 }
 
-// checkAccessKey cross-checks the instance identity carried by human tokens.
-//
-// Deliberately "if present, must match" rather than "must be present": app
-// tokens carry NO access_key claim, because a JWT payload is plainly
-// base64-decodable and embedding the instance's master key there would hand
-// it out to anyone holding the token.
-func checkAccessKey(claims jwt.MapClaims, s Settings) error {
-	ak, ok := claims["access_key"].(string)
-	if !ok {
-		return nil
-	}
-	if ak != s.AccessKey {
-		return fmt.Errorf("access key does not belong to this instance")
-	}
-	return nil
+// HashToken returns the hex-encoded SHA-256 digest of a raw bearer token.
+func HashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
-// isAppToken reports whether these claims came from a project-scoped app
-// token rather than a human login.
-func isAppToken(claims jwt.MapClaims) bool {
-	sub, _ := claims["sub"].(string)
-	return sub == subjectAppToken
+// principalFrom returns the authenticated principal attached to ctx.
+func principalFrom(ctx *fasthttp.RequestCtx) (*AuthPrincipal, bool) {
+	p, ok := ctx.UserValue(principalKey).(*AuthPrincipal)
+	return p, ok && p != nil
 }
 
-// emailFrom returns the caller's identity, or "" for an app token.
-//
-// The two-value assertion is load-bearing: app tokens carry no email claim at
-// all, so a plain assertion would panic on every app-token request.
-func emailFrom(claims jwt.MapClaims) string {
-	email, _ := claims["email"].(string)
-	return email
-}
-
-// validateRBAC reports whether claims satisfy a requirement.
-//
-// Two properties worth stating because both are easy to assume otherwise:
-// the match is OR across target, and it is an EXACT string comparison with no
-// wildcard expansion. "super:*" is a literal, not a pattern — which is why
-// the bootstrap admin, holding exactly that permission and the "admin" role,
-// cannot satisfy a route asking for "create_res" and the "user" role.
-func validateRBAC(claims jwt.MapClaims, key string, target []string) bool {
-	if len(target) == 0 {
-		// The route requires nothing.
-		return true
-	}
-
-	raw, ok := claims[key].([]any)
+// hasPermission reports whether the authenticated principal holds ANY of the
+// named permissions. Fails closed when no principal is attached.
+func hasPermission(ctx *fasthttp.RequestCtx, perms ...string) bool {
+	p, ok := principalFrom(ctx)
 	if !ok {
 		return false
 	}
-
-	held := make([]string, 0, len(raw))
-	for _, v := range raw {
-		// Claims arrive from JSON as []any. A non-string entry is malformed
-		// data, not a reason to fail the whole request.
-		if s, ok := v.(string); ok {
-			held = append(held, s)
-		}
-	}
-
-	for _, t := range target {
-		if slices.Contains(held, t) {
+	for _, perm := range perms {
+		if slices.Contains(p.Permissions, perm) {
 			return true
 		}
 	}
 	return false
 }
 
-// isProjectAllowed reports whether the token's allowed_apps claim covers this
-// project.
+// validateRBAC reports whether held satisfies a requirement.
 //
-// Unlike validateRBAC, an entry ending in "*" IS a genuine prefix wildcard:
-// "payments-*" grants every project whose namespace starts with "payments-",
-// not just one literally named "payments-*". An entry without "*" must match
-// the project key exactly.
-func isProjectAllowed(claims jwt.MapClaims, projectKey, ns string) bool {
-	raw, ok := claims["allowed_apps"].([]any)
-	if !ok {
-		return false
+// The match is OR across required, and it is an EXACT string comparison with
+// no wildcard expansion ("super:*" is compared literally).
+func validateRBAC(held, required []string) bool {
+	if len(required) == 0 {
+		return true
 	}
-
-	for _, v := range raw {
-		pattern, ok := v.(string)
-		if !ok {
-			continue
+	for _, req := range required {
+		if slices.Contains(held, req) {
+			return true
 		}
+	}
+	return false
+}
 
+// isProjectAllowed reports whether allowedApps covers this project.
+//
+// An entry ending in "*" is a prefix wildcard ("payments-*" matches both
+// "payments-india_checkout" and the bare namespace "payments_checkout"). An
+// entry without "*" must match projectKey exactly.
+func isProjectAllowed(allowedApps []string, projectKey, ns string) bool {
+	for _, pattern := range allowedApps {
 		prefix, isWildcard := strings.CutSuffix(pattern, "*")
 		if !isWildcard {
 			if pattern == projectKey {
@@ -204,10 +162,6 @@ func isProjectAllowed(claims jwt.MapClaims, projectKey, ns string) bool {
 			continue
 		}
 
-		// prefix still carries its trailing "-" (e.g. "payments-"). The third
-		// clause matters because a project key joins ns and app with "_", so
-		// a grant of "payments-*" would otherwise miss the project
-		// "payments_checkout" in the bare "payments" namespace.
 		if strings.HasPrefix(projectKey, prefix) ||
 			strings.HasPrefix(ns, prefix) ||
 			ns == strings.TrimSuffix(prefix, "-") {
@@ -217,78 +171,128 @@ func isProjectAllowed(claims jwt.MapClaims, projectKey, ns string) bool {
 	return false
 }
 
-// Authenticated wraps a handler with token verification and authorization.
-//
-// The order of checks, and the status code each produces, is v0's and is
-// recorded in the conformance vectors. The two "invalid token #N" messages
-// are deliberately opaque: an operator can find the branch in the logs, while
-// a caller learns only that the token was refused.
+// Authenticated wraps a handler with opaque token verification and live RBAC
+// authorization against the store.
 func (c *Core) Authenticated(next fasthttp.RequestHandler, pnr RBACConstraints) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		token := strings.TrimSpace(string(ctx.Request.Header.Peek("x-token")))
-		if token == "" {
+		rawToken := strings.TrimSpace(string(ctx.Request.Header.Peek("x-token")))
+		if rawToken == "" {
+			rawToken = strings.TrimSpace(string(ctx.Request.Header.Cookie(sailorTokenCookie)))
+		}
+		if rawToken == "" {
 			c.fail(ctx, http.StatusUnauthorized, contract.MsgUnableToAuthenticate)
 			return
 		}
 
-		claims, err := parseToken(token, c.settings)
-		if err != nil {
-			c.log.Error("parsing token", zap.Error(err))
-			c.fail(ctx, http.StatusBadRequest, contract.MsgInvalidToken)
-			return
-		}
-
-		if err := checkIssuer(claims); err != nil {
-			c.log.Warn("token with unknown issuer",
-				zap.String("from_ip", ctx.RemoteIP().String()))
-			c.fail(ctx, fasthttp.StatusForbidden, contract.MsgInvalidTokenIssuer)
-			return
-		}
-
-		if err := checkAccessKey(claims, c.settings); err != nil {
-			c.log.Warn("token with an access key from another instance",
-				zap.String("from_ip", ctx.RemoteIP().String()))
-			c.fail(ctx, fasthttp.StatusForbidden, contract.MsgInvalidTokenAccessKey)
-			return
-		}
-
-		email := emailFrom(claims)
-
-		if !validateRBAC(claims, "roles", pnr.Roles) ||
-			!validateRBAC(claims, "permissions", pnr.Permissions) {
-			c.log.Error("insufficient permissions",
-				zap.String("email", email),
-				zap.String("path", string(ctx.Path())))
-			c.fail(ctx, http.StatusUnauthorized, contract.MsgInsufficientPerms)
-			return
-		}
-
+		tokenHash := HashToken(rawToken)
 		p := extractParams(ctx)
 
-		// Only the literal create-project request is exempt from the
-		// allowed_apps check: a caller cannot already be "allowed" on a
-		// project that does not exist yet, and the role/permission checks
-		// above already gate who may create one.
-		//
-		// v0 originally tested strings.HasPrefix(path, "/api/v1/project"),
-		// which matches EVERY project-scoped route — tokens, resources,
-		// deployments — and so silently disabled the allowed_apps check
-		// everywhere rather than only at creation.
-		isProjectCreation := string(ctx.Method()) == fasthttp.MethodPut &&
-			string(ctx.Path()) == fmt.Sprintf("/api/v1/project/%s/%s", p.Ns, p.App)
+		sctx, cancel := c.storeCtx()
+		defer cancel()
 
-		if p.ProjectKey != "" && !isProjectCreation {
-			if !isProjectAllowed(claims, string(p.ProjectKey), p.Ns) {
-				c.log.Error("project not in allowed_apps",
-					zap.String("email", email),
-					zap.String("project", string(p.ProjectKey)))
-				c.fail(ctx, http.StatusUnauthorized, contract.MsgInsufficientAccess)
-				return
+		var (
+			principal *AuthPrincipal
+			status    int
+			errMsg    string
+		)
+
+		err := c.store.Begin(sctx, func(tx store.Tx) error {
+			tok, err := tx.GetAuthTokenByHash(tokenHash)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					status, errMsg = http.StatusUnauthorized, contract.MsgInvalidToken
+					return nil
+				}
+				return err
 			}
+
+			if tok.Revoked || (!tok.ExpiresAt.IsZero() && time.Now().After(tok.ExpiresAt)) {
+				status, errMsg = http.StatusUnauthorized, contract.MsgInvalidToken
+				return nil
+			}
+
+			switch tok.Kind {
+			case store.AuthTokenApp:
+				// App tokens are strictly scoped to a single project and may
+				// only invoke project-scoped routes that require no elevated
+				// human permissions (e.g. GET /resource, POST /consumer-report).
+				if p.ProjectKey == "" || tok.ProjectKey != p.ProjectKey {
+					status, errMsg = http.StatusForbidden, contract.MsgInsufficientAccess
+					return nil
+				}
+				if len(pnr.Permissions) > 0 || !validateRBAC([]string{RoleUser}, pnr.Roles) {
+					status, errMsg = http.StatusForbidden, contract.MsgInsufficientPerms
+					return nil
+				}
+				principal = &AuthPrincipal{
+					TokenID:     tok.ID,
+					Kind:        store.AuthTokenApp,
+					ProjectKey:  tok.ProjectKey,
+					Roles:       []string{RoleUser},
+					AllowedApps: []string{string(tok.ProjectKey)},
+				}
+				return nil
+
+			case store.AuthTokenUser:
+				// Load live user record on every request so RBAC revocations
+				// and allowed_apps changes take effect immediately.
+				user, err := tx.GetUser(tok.UserEmail)
+				if err != nil {
+					if errors.Is(err, store.ErrNotFound) {
+						status, errMsg = http.StatusUnauthorized, contract.MsgInvalidToken
+						return nil
+					}
+					return err
+				}
+
+				if !validateRBAC(user.Roles, pnr.Roles) || !validateRBAC(user.Permissions, pnr.Permissions) {
+					c.log.Warn("insufficient permissions",
+						zap.String("email", user.Email),
+						zap.String("path", string(ctx.Path())))
+					status, errMsg = http.StatusForbidden, contract.MsgInsufficientPerms
+					return nil
+				}
+
+				isProjectCreation := string(ctx.Method()) == fasthttp.MethodPut &&
+					string(ctx.Path()) == fmt.Sprintf("/api/v1/project/%s/%s", p.Ns, p.App)
+
+				if p.ProjectKey != "" && !isProjectCreation {
+					if !isProjectAllowed(user.AllowedApps, string(p.ProjectKey), p.Ns) {
+						c.log.Warn("project not in allowed_apps",
+							zap.String("email", user.Email),
+							zap.String("project", string(p.ProjectKey)))
+						status, errMsg = http.StatusForbidden, contract.MsgInsufficientAccess
+						return nil
+					}
+				}
+
+				principal = &AuthPrincipal{
+					TokenID:     tok.ID,
+					Kind:        store.AuthTokenUser,
+					Email:       user.Email,
+					Roles:       user.Roles,
+					Permissions: user.Permissions,
+					AllowedApps: user.AllowedApps,
+				}
+				return nil
+
+			default:
+				status, errMsg = http.StatusUnauthorized, contract.MsgInvalidToken
+				return nil
+			}
+		})
+		if err != nil {
+			c.log.Error("authenticating request", zap.Error(err))
+			c.fail(ctx, http.StatusInternalServerError, contract.MsgUnableToAuthenticate)
+			return
+		}
+		if status != 0 {
+			c.fail(ctx, status, errMsg)
+			return
 		}
 
-		ctx.SetUserValue(claimsKey, claims)
-		ctx.SetUserValue(emailKey, email)
+		ctx.SetUserValue(principalKey, principal)
+		ctx.SetUserValue(emailKey, principal.Email)
 		next(ctx)
 	}
 }

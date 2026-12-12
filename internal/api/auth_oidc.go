@@ -18,42 +18,133 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	oidc "github.com/coreos/go-oidc"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/valyala/fasthttp"
 	"golang.org/x/oauth2"
 )
 
-// sailorTokenCookie is the cookie v0's OIDC callback sets on success. Kept
-// under this exact name because the console reads it by name, not via any
-// response body field.
-const sailorTokenCookie = "__sailor_token"
+const (
+	// sailorTokenCookie is the HttpOnly session cookie set by AuthCallbackHandler
+	// for browser console logins.
+	sailorTokenCookie = "__sailor_token"
 
-// oidcProviderTimeout bounds every call out to the identity provider --
-// discovery, code exchange, and ID-token verification all cross the network
-// to a third party, so this gets more headroom than DefaultStoreTimeout's
-// budget for a purely internal storage call.
-const oidcProviderTimeout = 15 * time.Second
+	// oidcStateCookie carries the HMAC-signed anti-CSRF state, PKCE verifier,
+	// and optional CLI loopback callback parameters across the OIDC redirect.
+	oidcStateCookie = "__sailor_oidc_state"
 
-// AuthOIDCHandler redirects the caller to the configured identity provider's
-// authorization endpoint.
+	oidcStateTTL   = 5 * time.Minute
+	oidcStateScope = "oidc-state-hmac"
+
+	// oidcProviderTimeout bounds calls out to the identity provider.
+	oidcProviderTimeout = 15 * time.Second
+)
+
+type oidcStatePayload struct {
+	State        string `json:"s"`
+	CodeVerifier string `json:"v"`
+	CLIPort      int    `json:"p,omitempty"`
+	CLIState     string `json:"cs,omitempty"`
+	Exp          int64  `json:"e"`
+}
+
+func (c *Core) signOIDCState(p oidcStatePayload) (string, error) {
+	key, err := vault.DeriveSubkey(c.settings.MasterKey, oidcStateScope)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(raw)
+	sig := mac.Sum(nil)
+
+	return base64.RawURLEncoding.EncodeToString(raw) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func (c *Core) verifyOIDCState(cookieVal string) (oidcStatePayload, error) {
+	parts := strings.Split(cookieVal, ".")
+	if len(parts) != 2 {
+		return oidcStatePayload{}, errors.New("malformed oidc state cookie")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return oidcStatePayload{}, errors.New("malformed oidc state payload")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return oidcStatePayload{}, errors.New("malformed oidc state signature")
+	}
+
+	key, err := vault.DeriveSubkey(c.settings.MasterKey, oidcStateScope)
+	if err != nil {
+		return oidcStatePayload{}, err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(raw)
+	expected := mac.Sum(nil)
+	if !hmac.Equal(sig, expected) {
+		return oidcStatePayload{}, errors.New("invalid oidc state signature")
+	}
+
+	var p oidcStatePayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return oidcStatePayload{}, errors.New("corrupt oidc state payload")
+	}
+	if time.Now().Unix() > p.Exp {
+		return oidcStatePayload{}, errors.New("expired oidc state")
+	}
+	return p, nil
+}
+
+func randomURLSafe(nBytes int) (string, error) {
+	buf := make([]byte, nBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// AuthOIDCHandler starts an OIDC Authorization Code + PKCE (S256) flow with a
+// server-generated anti-CSRF state bound to an HttpOnly HMAC-signed cookie.
 //
-// UNAUTHENTICATED by design, like AuthBasicHandler: this is where a session
-// begins, before any sailor token exists to present.
+// CLI callers may pass ?cli_port=<1024..65535>&cli_state=<random> so the
+// callback redirects directly to their local loopback listener instead of
+// stashing tokens on the user record.
 func (c *Core) AuthOIDCHandler(ctx *fasthttp.RequestCtx) {
-	fp := ctx.QueryArgs().Peek("fp")
-	if len(fp) == 0 {
-		// v0's own status code for this branch, preserved as-is: a missing
-		// caller identifier reads as a client error, but the recorded
-		// contract is 500.
-		c.fail(ctx, http.StatusInternalServerError, "unknown caller")
-		return
+	var (
+		cliPort  int
+		cliState string
+	)
+	if rawPort := strings.TrimSpace(string(ctx.QueryArgs().Peek("cli_port"))); rawPort != "" {
+		port, err := strconv.Atoi(rawPort)
+		if err != nil || port < 1024 || port > 65535 {
+			c.fail(ctx, http.StatusBadRequest, "invalid cli_port")
+			return
+		}
+		cliState = strings.TrimSpace(string(ctx.QueryArgs().Peek("cli_state")))
+		if cliState == "" || len(cliState) > 256 {
+			c.fail(ctx, http.StatusBadRequest, "invalid cli_state")
+			return
+		}
+		cliPort = port
 	}
 
 	oidcCfg, present, err := c.oidcSetting()
@@ -66,10 +157,6 @@ func (c *Core) AuthOIDCHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Deliberately NOT derived from ctx (*fasthttp.RequestCtx): its Done()
-	// panics outright when not created by a running server, and every
-	// go-oidc/oauth2 call below threads this through to an http.Client that
-	// will inspect cancellation.
 	pctx, cancel := context.WithTimeout(context.Background(), oidcProviderTimeout)
 	defer cancel()
 
@@ -79,6 +166,38 @@ func (c *Core) AuthOIDCHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	state, err := randomURLSafe(32)
+	if err != nil {
+		c.fail(ctx, http.StatusInternalServerError, "failed to generate oidc state")
+		return
+	}
+	codeVerifier := oauth2.GenerateVerifier()
+
+	signedState, err := c.signOIDCState(oidcStatePayload{
+		State:        state,
+		CodeVerifier: codeVerifier,
+		CLIPort:      cliPort,
+		CLIState:     cliState,
+		Exp:          time.Now().Add(oidcStateTTL).Unix(),
+	})
+	if err != nil {
+		c.fail(ctx, http.StatusInternalServerError, "failed to sign oidc state")
+		return
+	}
+
+	secureCookie := ctx.IsTLS() || strings.HasPrefix(strings.ToLower(oidcCfg.RedirectURL), "https://")
+
+	stateCookie := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(stateCookie)
+	stateCookie.SetKey(oidcStateCookie)
+	stateCookie.SetValue(signedState)
+	stateCookie.SetHTTPOnly(true)
+	stateCookie.SetSecure(secureCookie)
+	stateCookie.SetPath("/api/v1/auth/callback")
+	stateCookie.SetMaxAge(int(oidcStateTTL.Seconds()))
+	stateCookie.SetSameSite(fasthttp.CookieSameSiteLaxMode)
+	ctx.Response.Header.SetCookie(stateCookie)
+
 	oauth2Config := oauth2.Config{
 		ClientID:     oidcCfg.ClientID,
 		ClientSecret: oidcCfg.ClientSecret,
@@ -87,27 +206,45 @@ func (c *Core) AuthOIDCHandler(ctx *fasthttp.RequestCtx) {
 		Scopes:       oidcCfg.Scopes,
 	}
 
-	// The fingerprint doubles as the OAuth2 state parameter, exactly as v0
-	// does: the CLI generates it, passes it here, and later presents it
-	// again at GET /auth/token to claim the session AuthCallbackHandler
-	// stashes. v0 flags this itself as worth revisiting (a real anti-CSRF
-	// state should not double as the caller's own identifier) -- reproduced
-	// as-is rather than silently hardened, since the CLI generates and
-	// checks this value and changing its shape here is a wire change.
-	ctx.Redirect(oauth2Config.AuthCodeURL(string(fp)), http.StatusFound)
+	ctx.Redirect(oauth2Config.AuthCodeURL(state, oauth2.S256ChallengeOption(codeVerifier)), http.StatusFound)
 }
 
-// AuthCallbackHandler completes an OIDC login: it exchanges the provider's
-// authorization code, verifies the returned ID token, and stashes a freshly
-// minted sailor session on the user record for GET /auth/token to collect.
-//
-// UNAUTHENTICATED by design, the same reasoning as AuthOIDCHandler and
-// AuthBasicHandler: the caller has no sailor token yet, because this is
-// where one is born.
+// AuthCallbackHandler completes an OIDC login: it verifies the HMAC-signed
+// state cookie against the query state (anti-CSRF), exchanges the authorization
+// code using the bound PKCE verifier, verifies the ID token and email, mints an
+// opaque user session token in auth_token, and either redirects to the CLI's
+// localhost callback or sets the HttpOnly __sailor_token browser cookie.
 func (c *Core) AuthCallbackHandler(ctx *fasthttp.RequestCtx) {
-	state := ctx.QueryArgs().Peek("state")
-	if len(state) == 0 {
-		c.fail(ctx, http.StatusBadRequest, "unknown caller")
+	if errMsg := ctx.QueryArgs().Peek("error"); len(errMsg) > 0 {
+		c.fail(ctx, http.StatusBadRequest, string(errMsg))
+		return
+	}
+
+	state := string(ctx.QueryArgs().Peek("state"))
+	if state == "" {
+		c.fail(ctx, http.StatusBadRequest, "missing state")
+		return
+	}
+
+	// Expire the state cookie immediately so it cannot be replayed.
+	clearCookie := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(clearCookie)
+	clearCookie.SetKey(oidcStateCookie)
+	clearCookie.SetValue("")
+	clearCookie.SetHTTPOnly(true)
+	clearCookie.SetPath("/api/v1/auth/callback")
+	clearCookie.SetMaxAge(-1)
+	ctx.Response.Header.SetCookie(clearCookie)
+
+	rawStateCookie := string(ctx.Request.Header.Cookie(oidcStateCookie))
+	if rawStateCookie == "" {
+		c.fail(ctx, http.StatusForbidden, "invalid or expired oidc state")
+		return
+	}
+
+	statePayload, err := c.verifyOIDCState(rawStateCookie)
+	if err != nil || subtle.ConstantTimeCompare([]byte(state), []byte(statePayload.State)) != 1 {
+		c.fail(ctx, http.StatusForbidden, "invalid or expired oidc state")
 		return
 	}
 
@@ -118,11 +255,6 @@ func (c *Core) AuthCallbackHandler(ctx *fasthttp.RequestCtx) {
 	}
 	if !present {
 		c.fail(ctx, http.StatusNotFound, "oidc sailor settings not present")
-		return
-	}
-
-	if errMsg := ctx.QueryArgs().Peek("error"); len(errMsg) > 0 {
-		c.fail(ctx, http.StatusBadRequest, string(errMsg))
 		return
 	}
 
@@ -144,8 +276,8 @@ func (c *Core) AuthCallbackHandler(ctx *fasthttp.RequestCtx) {
 	}
 	verifier := provider.Verifier(&oidc.Config{ClientID: oidcCfg.ClientID})
 
-	code := ctx.QueryArgs().Peek("code")
-	token, err := oauth2Config.Exchange(pctx, string(code))
+	code := string(ctx.QueryArgs().Peek("code"))
+	token, err := oauth2Config.Exchange(pctx, code, oauth2.VerifierOption(statePayload.CodeVerifier))
 	if err != nil {
 		c.fail(ctx, http.StatusInternalServerError, err.Error())
 		return
@@ -169,88 +301,103 @@ func (c *Core) AuthCallbackHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// email is how a sailor identity is keyed everywhere else in this
-	// package (users, RBAC, app tokens) -- an IdP that omits it from the ID
-	// token leaves nothing to look up or provision against.
 	email, ok := claims["email"].(string)
-	if !ok {
+	if !ok || strings.TrimSpace(email) == "" {
 		c.log.Error("oidc: scopes must include email, since email is the sailor username for an OIDC login")
 		c.fail(ctx, http.StatusInternalServerError, "error while updating sailor user")
 		return
 	}
 
-	// Sailor's own session policy overrides whatever the IdP granted: its
-	// exp is the IdP's choice, this one is ours, and iss/sub/aud identify
-	// the token as sailor's own from here on, not the provider's.
-	claims["iss"] = issuerSailor
-	claims["sub"] = subjectOIDC
-	claims["aud"] = issuerSailor
-	claims["exp"] = time.Now().Add(HumanTokenValidity).Unix()
-	claims["access_key"] = c.settings.AccessKey
-	claims["secret_key"] = c.settings.SecretKey
+	if verified, present := claims["email_verified"].(bool); present && !verified {
+		c.fail(ctx, http.StatusForbidden, "email is not verified")
+		return
+	}
 
 	sctx, scancel := c.storeCtx()
 	defer scancel()
 
-	var sailorToken string
+	var (
+		sailorToken string
+		expiresAt   time.Time
+	)
 	err = c.store.Begin(sctx, func(tx store.Tx) error {
-		user, err := tx.GetUser(email)
+		_, err := tx.GetUser(email)
 		switch {
 		case err == nil:
-			// An existing identity carries its own grants into the new
-			// token -- an OIDC login must not silently escalate or reset
-			// what an admin already configured for this user.
-			claims["roles"] = user.Roles
-			claims["permissions"] = user.Permissions
-			claims["allowed_apps"] = user.AllowedApps
+			// Preserve existing user record and grants untouched.
 		case errors.Is(err, store.ErrNotFound):
-			// Brand new identity, provisioned with no grants at all --
-			// matching v0 exactly: an OIDC login alone never hands out any
-			// capability, only an authenticated email.
-			user = store.User{Email: email, Username: email}
+			// Provision bare identity with zero grants.
+			if err := tx.PutUser(store.User{Email: email, Username: email}); err != nil {
+				return err
+			}
 		default:
 			return err
 		}
 
-		signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims(claims)).
-			SignedString([]byte(c.settings.TokenKey))
+		tokID, err := generateID("usrtok", 24)
 		if err != nil {
 			return err
 		}
-		sailorToken = signed
-		user.Token = signed
-		user.Fingerprint = string(state)
+		raw, hash, err := GenerateOpaqueToken(TokenPrefixUser)
+		if err != nil {
+			return err
+		}
 
-		return tx.PutUser(user)
+		now := time.Now().UTC()
+		expires := now.Add(HumanTokenValidity)
+
+		if err := tx.PutAuthToken(store.AuthToken{
+			ID:        tokID,
+			TokenHash: hash,
+			Kind:      store.AuthTokenUser,
+			UserEmail: email,
+			CreatedAt: now,
+			ExpiresAt: expires,
+		}); err != nil {
+			return err
+		}
+
+		sailorToken = raw
+		expiresAt = expires
+		return nil
 	})
 	if err != nil {
 		c.fail(ctx, http.StatusInternalServerError, "error while updating sailor user")
 		return
 	}
 
+	if statePayload.CLIPort > 0 {
+		target := fmt.Sprintf("http://127.0.0.1:%d/callback?token=%s&state=%s&expires_at=%s",
+			statePayload.CLIPort,
+			url.QueryEscape(sailorToken),
+			url.QueryEscape(statePayload.CLIState),
+			url.QueryEscape(expiresAt.Format(time.RFC3339)),
+		)
+		ctx.Redirect(target, http.StatusFound)
+		return
+	}
+
+	secureCookie := ctx.IsTLS() || strings.HasPrefix(strings.ToLower(oidcCfg.RedirectURL), "https://")
+
 	cookie := fasthttp.AcquireCookie()
 	defer fasthttp.ReleaseCookie(cookie)
 	cookie.SetKey(sailorTokenCookie)
 	cookie.SetValue(sailorToken)
-	cookie.SetSecure(true)
+	cookie.SetSecure(secureCookie)
 	cookie.SetHTTPOnly(true)
 	cookie.SetPath("/")
-	cookie.SetDomain(string(ctx.Host()))
-	cookie.SetMaxAge(int(time.Until(idToken.Expiry).Seconds()))
+	if host := string(ctx.Host()); host != "" {
+		cookie.SetDomain(host)
+	}
+	cookie.SetMaxAge(int(HumanTokenValidity.Seconds()))
 	cookie.SetSameSite(fasthttp.CookieSameSiteLaxMode)
 	ctx.Response.Header.SetCookie(cookie)
 
 	c.ok(ctx)
 }
 
-// oidcSetting decodes the instance's "oidc" settings block.
-//
-// Mirrors rxSettingsFromRaw/consoleHostsFromRaw's technique in
-// cmd/sailor-v1/main.go for the same reason: v1 carries this block as
-// untyped JSON in store.InstanceSettings.Raw rather than modelling it as its
-// own column, the same way GET /setting reproduces every other block
-// verbatim. present is false exactly when v0's own `ss.OIDC == nil` check
-// would be true -- no block configured at all.
+// oidcSetting decodes the instance's "oidc" settings block and unseals its
+// client_secret when stored as a scoped envelope.
 func (c *Core) oidcSetting() (oidcValidation, bool, error) {
 	sctx, cancel := c.storeCtx()
 	defer cancel()
@@ -280,6 +427,13 @@ func (c *Core) oidcSetting() (oidcValidation, bool, error) {
 	var v oidcValidation
 	if err := json.Unmarshal(b, &v); err != nil {
 		return oidcValidation{}, false, err
+	}
+	if vault.IsScopedEnvelope([]byte(v.ClientSecret)) {
+		plain, err := vault.OpenScoped(c.settings.MasterKey, settingsOIDCScope, []byte(v.ClientSecret))
+		if err != nil {
+			return oidcValidation{}, false, fmt.Errorf("decrypting oidc client_secret: %w", err)
+		}
+		v.ClientSecret = string(plain)
 	}
 	return v, true, nil
 }

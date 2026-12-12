@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	plugrpc "github.com/sailorhq/plug/sdk/proto"
+	"github.com/sailorhq/sailor/internal/api"
 	"github.com/sailorhq/sailor/internal/api/handlertest"
 	"github.com/sailorhq/sailor/internal/contract"
 	"github.com/sailorhq/sailor/internal/publishstatus"
@@ -229,12 +230,7 @@ func TestCreateDeployment_UnknownResourceFails(t *testing.T) {
 	assert.NotEqual(t, 200, ctx.Response.StatusCode())
 }
 
-// TestCreateDeployment_EncryptedResourceStoresEnvelopeEncryptedContent closes
-// a real, previously untested gap: req.SecretData was validated by
-// Gatekeeper and then discarded -- an encrypted resource's release content
-// was empty bytes, never vault-encrypted or persisted, with no test anywhere
-// that would have caught it.
-func TestCreateDeployment_EncryptedResourceStoresEnvelopeEncryptedContent(t *testing.T) {
+func TestCreateDeployment_EncryptedResourceStoresScopedEnvelopeContent(t *testing.T) {
 	c := newCore(t)
 	c.SeedResource(t, "secrets", true)
 
@@ -249,21 +245,63 @@ func TestCreateDeployment_EncryptedResourceStoresEnvelopeEncryptedContent(t *tes
 		release, err = tx.GetRelease(c.Key(), "secrets", 1)
 		return err
 	}))
-	require.NotEmpty(t, release.Content, "an encrypted resource's release content must not be empty bytes")
+	require.NotEmpty(t, release.Content)
+	assert.True(t, vault.IsScopedEnvelope(release.Content),
+		"stored content must be a versioned ScopedEnvelope")
+	assert.NotContains(t, string(release.Content), "shh-do-not-tell",
+		"persisted envelope must never contain plaintext")
 
-	var records map[string]vault.SecretRecord
-	require.NoError(t, json.Unmarshal(release.Content, &records),
-		"stored content must be the SecretRecord JSON shape, not raw plaintext")
-
-	rec, ok := records["api_key"]
-	require.True(t, ok, "expected an api_key record")
-	assert.NotContains(t, rec.EncryptedSecret, "shh-do-not-tell",
-		"the persisted record must never contain the plaintext secret")
-
-	got, err := vault.DecryptSecretData(release.Content, handlertest.TestSecretKey, handlertest.TestAccessKey)
+	scope := api.SecretScope(c.Key(), "secrets")
+	plain, err := vault.OpenScoped(handlertest.TestMasterKey(), scope, release.Content)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]string{"api_key": "shh-do-not-tell"}, got,
-		"decrypting with the instance's own key material must reproduce the submitted secret exactly")
+	assert.JSONEq(t, `{"api_key":"shh-do-not-tell"}`, string(plain))
+
+	// Cross-project/resource scope tampering must fail authentication.
+	_, err = vault.OpenScoped(handlertest.TestMasterKey(), api.SecretScope(store.NewProjectKey("other", "app"), "secrets"), release.Content)
+	assert.Error(t, err, "ciphertext sealed for one scope must never open under another")
+}
+
+func TestEncryptedRBAC_DeniesCallerWithoutEncryptedPermissions(t *testing.T) {
+	c := newCore(t)
+	c.SeedResource(t, "secrets", true)
+
+	// Seed an encrypted release using full privileges first.
+	seedDep := c.Ctx(t, http.MethodPut, "payments", "checkout", "secrets",
+		[]byte(`{"desc":"v1","secret_data":{"api_key":"top-secret"},"local_version":0}`))
+	c.CreateDeploymentHandler(seedDep)
+	require.Equal(t, 200, seedDep.Response.StatusCode())
+
+	nonEncryptedPrincipal := &api.AuthPrincipal{
+		Kind:        store.AuthTokenUser,
+		Email:       "limited@sailor.local",
+		Roles:       []string{api.RoleUser},
+		Permissions: []string{api.PermCreateResource, api.PermCreateDeployment, api.PermDeploy, api.PermViewDeploy},
+		AllowedApps: []string{"payments_checkout"},
+	}
+
+	// Create encrypted resource -> 403.
+	createRes := c.CtxWithPrincipal(t, http.MethodPut, "payments", "checkout", "new-secret",
+		[]byte(`{"encrypted":true}`), nonEncryptedPrincipal)
+	c.CreateResourceHandler(createRes)
+	assert.Equal(t, 403, createRes.Response.StatusCode())
+
+	// Create encrypted deployment -> 403.
+	createDep := c.CtxWithPrincipal(t, http.MethodPut, "payments", "checkout", "secrets",
+		[]byte(`{"desc":"v2","secret_data":{"k":"v"},"local_version":1}`), nonEncryptedPrincipal)
+	c.CreateDeploymentHandler(createDep)
+	assert.Equal(t, 403, createDep.Response.StatusCode())
+
+	// Deploy encrypted resource -> 403.
+	deployCtx := c.CtxWithPrincipal(t, http.MethodPost, "payments", "checkout", "secrets",
+		[]byte(`{"version":"1"}`), nonEncryptedPrincipal)
+	c.DeployResourceHandler(deployCtx)
+	assert.Equal(t, 403, deployCtx.Response.StatusCode())
+
+	// View encrypted deployment content -> 403.
+	getContent := c.CtxWithPrincipal(t, http.MethodGet, "payments", "checkout", "secrets", nil, nonEncryptedPrincipal)
+	getContent.SetUserValue("version", "1")
+	c.GetDeploymentContentHandler(getContent)
+	assert.Equal(t, 403, getContent.Response.StatusCode())
 }
 
 // TestCreateDeployment_EncryptedResourceGatekeeperStillSeesPlaintext proves

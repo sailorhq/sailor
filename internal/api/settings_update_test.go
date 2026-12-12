@@ -7,6 +7,7 @@ import (
 
 	"github.com/sailorhq/sailor/internal/api/handlertest"
 	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -110,25 +111,53 @@ func TestUpdateSettings_HostURLOnlyOverwritesWhenNonEmpty(t *testing.T) {
 		"an update that never mentions hostURL must not blank it")
 }
 
-// TestUpdateSettings_NeverTouchesTheKeyMaterial is the property that matters
-// most: accessKey/secretKey/tokenKey have json tags on the wire-compatible
-// request shape and a caller CAN send them, but this endpoint must never
-// persist whatever they sent -- those fields change nowhere but at bootstrap.
-func TestUpdateSettings_NeverTouchesTheKeyMaterial(t *testing.T) {
+func TestUpdateSettings_NeverTouchesIdentityFieldsAndSealsRedactsSecrets(t *testing.T) {
 	c := handlertest.NewCore(t)
 	c.SeedSettings(t, store.InstanceSettings{
-		AccessKey: "original-access", SecretKey: "original-secret", TokenKey: "original-token",
+		InstanceID: "inst-original",
+		KeyCanary:  "canary-original",
 	})
 
-	body := []byte(`{"accessKey":"attacker-supplied","secretKey":"attacker-supplied","rxs":[]}`)
+	body := []byte(`{"oidc":{"client_id":"c1","client_secret":"super-oidc-secret",` +
+		`"issuer_url":"https://idp.test","redirect_url":"https://sailor.test/cb","scopes":["openid","email"]},` +
+		`"s3":{"bucket":"b1","region":"ap-south-1","accessKey":"ak1","secretKey":"super-s3-secret"}}`)
 	ctx := c.CtxProject(t, http.MethodPost, "", "", body)
 	c.UpdateSettingsHandler(ctx)
 	require.Equal(t, 200, ctx.Response.StatusCode())
 
+	// Stored values must be sealed envelopes, never plaintext.
 	s := c.ReadSettings(t)
-	assert.Equal(t, "original-access", s.AccessKey)
-	assert.Equal(t, "original-secret", s.SecretKey)
-	assert.Equal(t, "original-token", s.TokenKey)
+	assert.Equal(t, "inst-original", s.InstanceID)
+	assert.Equal(t, "canary-original", s.KeyCanary)
+
+	oidcStored := s.Raw["oidc"].(map[string]any)["client_secret"].(string)
+	s3Stored := s.Raw["s3"].(map[string]any)["secretKey"].(string)
+	assert.True(t, vault.IsScopedEnvelope([]byte(oidcStored)))
+	assert.True(t, vault.IsScopedEnvelope([]byte(s3Stored)))
+	assert.NotContains(t, oidcStored, "super-oidc-secret")
+	assert.NotContains(t, s3Stored, "super-s3-secret")
+
+	// GET /setting must redact both secrets to "********".
+	getCtx := c.CtxProject(t, http.MethodGet, "", "", nil)
+	c.GetSettingsHandler(getCtx)
+	require.Equal(t, 200, getCtx.Response.StatusCode())
+	var out map[string]any
+	require.NoError(t, json.Unmarshal(getCtx.Response.Body(), &out))
+	assert.Equal(t, "********", out["oidc"].(map[string]any)["client_secret"])
+	assert.Equal(t, "********", out["s3"].(map[string]any)["secretKey"])
+
+	// Re-submitting "********" must preserve the previously sealed secrets.
+	updateAgain := []byte(`{"oidc":{"client_id":"c1","client_secret":"********",` +
+		`"issuer_url":"https://idp.test","redirect_url":"https://sailor.test/cb","scopes":["openid","email"]},` +
+		`"s3":{"bucket":"b2","region":"ap-south-1","accessKey":"ak1","secretKey":"********"}}`)
+	ctx2 := c.CtxProject(t, http.MethodPost, "", "", updateAgain)
+	c.UpdateSettingsHandler(ctx2)
+	require.Equal(t, 200, ctx2.Response.StatusCode())
+
+	s2 := c.ReadSettings(t)
+	assert.Equal(t, oidcStored, s2.Raw["oidc"].(map[string]any)["client_secret"])
+	assert.Equal(t, s3Stored, s2.Raw["s3"].(map[string]any)["secretKey"])
+	assert.Equal(t, "b2", s2.Raw["s3"].(map[string]any)["bucket"])
 }
 
 func TestUpdateSettings_TakesEffectOnGetSettings(t *testing.T) {

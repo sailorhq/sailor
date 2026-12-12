@@ -17,16 +17,11 @@
 package api
 
 import (
-	"context"
-
 	"github.com/fasthttp/router"
-	"github.com/sailorhq/sailor/internal/store"
 	"github.com/valyala/fasthttp"
 )
 
-// Role and permission names. Duplicated as literals rather than imported from
-// cmd/sailor/routes to keep the v1 package free of a dependency on v0, and
-// asserted against those constants in a test so a rename cannot drift.
+// Role and permission names.
 const (
 	RoleAdmin = "admin"
 	RoleUser  = "user"
@@ -42,6 +37,9 @@ const (
 	PermViewGatekeeper   = "view_gatekeeper"
 	PermEditGatekeeper   = "edit_gatekeeper"
 	PermEditSignal       = "edit_signal"
+	PermCreateEncrypted  = "create_encrypted"
+	PermDeployEncrypted  = "deploy_encrypted"
+	PermViewEncrypted    = "view_encrypted"
 )
 
 // RegisterRoutes wires the v1 handlers onto a router group.
@@ -170,8 +168,6 @@ func (c *Core) RegisterRoutes(g *router.Group) {
 			Permissions: []string{PermSuperAdmin},
 		}))
 
-	g.GET("/keypair/{namespace}/{app}", c.ClientCallable(c.GetKeyPairHandler))
-
 	g.GET("/audit",
 		c.Authenticated(c.GetAuditHandler, RBACConstraints{
 			Roles: []string{RoleAdmin},
@@ -202,8 +198,8 @@ func (c *Core) RegisterRoutes(g *router.Group) {
 
 	g.GET("/project/{namespace}/{app}/token",
 		c.Authenticated(c.ListAppTokensHandler, RBACConstraints{
-			Roles:       []string{RoleAdmin, RoleUser},
-			Permissions: []string{PermSuperAdmin, PermCreateResource},
+			Roles:       []string{RoleAdmin},
+			Permissions: []string{PermSuperAdmin},
 		}))
 
 	g.DELETE("/project/{namespace}/{app}/token/{id}",
@@ -230,34 +226,23 @@ func (c *Core) RegisterRoutes(g *router.Group) {
 			Permissions: []string{PermViewSetting},
 		}))
 
-	// UNAUTHENTICATED by design, matching v0: these are the routes that
-	// present credentials somewhere other than an existing x-token, because
-	// this is where a token comes from (basic login, or an OIDC round trip
-	// through /auth/oidc and back via /auth/callback) or terminates (the
-	// OIDC pickup clearing its stashed session).
+	// UNAUTHENTICATED by design: these are the entry points that exchange
+	// credentials or complete an OIDC round trip to mint an opaque session token.
 	g.POST("/auth/basic", c.AuthBasicHandler)
-	g.GET("/auth/token", c.GetTokenHandler)
 	g.GET("/auth/oidc", c.AuthOIDCHandler)
 	g.ANY("/auth/callback", c.AuthCallbackHandler)
 
+	// Self-service password change (requires x-old-pass and target == caller)
+	// or admin password reset (requires super:*); enforced inside the handler.
 	g.POST("/setting/passwd",
 		c.Authenticated(c.ChangePasswordHandler, RBACConstraints{
-			Roles:       []string{RoleAdmin},
-			Permissions: []string{PermSuperAdmin},
+			Roles: []string{RoleAdmin, RoleUser},
 		}))
 }
 
-// ClientCallable gates a route that both consumers and humans reach.
-//
-// It reproduces a v0 quirk worth naming: when the project does NOT exist, the
-// request is passed through UNAUTHENTICATED and the handler answers on its
-// own. Skipping authentication because a lookup missed is backwards — the
-// check should not depend on the thing being checked — but the impact is
-// limited to a 404 for a nonexistent project, and reproducing it is required
-// while compatibility is absolute.
-//
-// Flagged here rather than silently fixed so that a later decision to change
-// it is a deliberate one with a registered divergence.
+// ClientCallable gates a project-scoped route that both app tokens and human
+// callers reach. Authentication is always enforced before any store lookup so
+// nonexistent projects cannot be enumerated unauthenticated.
 func (c *Core) ClientCallable(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
 		p := extractParams(ctx)
@@ -265,26 +250,6 @@ func (c *Core) ClientCallable(next fasthttp.RequestHandler) fasthttp.RequestHand
 			c.fail(ctx, fasthttp.StatusForbidden, "unable to identify sailor project")
 			return
 		}
-
-		sctx, cancel := c.storeCtx()
-		defer cancel()
-
-		var exists bool
-		_ = c.store.Begin(sctx, func(tx store.Tx) error {
-			if _, err := tx.GetProject(p.ProjectKey); err == nil {
-				exists = true
-			}
-			return nil
-		})
-
-		if !exists {
-			next(ctx)
-			return
-		}
-
 		c.Authenticated(next, RBACConstraints{Roles: []string{RoleUser}})(ctx)
 	}
 }
-
-// compile-time check that the store context type is what Begin expects.
-var _ = context.Background

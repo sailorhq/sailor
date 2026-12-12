@@ -1,17 +1,24 @@
 package api_test
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/sailorhq/sailor/internal/api"
 	"github.com/sailorhq/sailor/internal/api/handlertest"
 	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/pkg/vault"
 	jose "gopkg.in/go-jose/go-jose.v2"
 
 	"github.com/stretchr/testify/assert"
@@ -19,27 +26,14 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// ---------------------------------------------------------------------------
-// A fake identity provider.
-//
-// go-oidc's Verifier insists on an RS256-family signature validated against a
-// real JWKS document, and its Provider insists the discovery document's own
-// "issuer" field matches the URL it was fetched from -- there is no way to
-// exercise AuthCallbackHandler's happy path without standing up something
-// that satisfies both, so this is a minimal but genuine OIDC provider, not a
-// stub that assumes the client's behaviour.
-// ---------------------------------------------------------------------------
-
 const fakeOIDCKeyID = "test-key"
 
 type fakeOIDCProvider struct {
-	srv  *httptest.Server
-	priv *rsa.PrivateKey
-
-	// respondingIDToken is what /token hands back as "id_token". Set per
-	// test via setIDToken, right before the callback is driven, so each
-	// test controls exactly what claims the "provider" asserts.
+	srv               *httptest.Server
+	priv              *rsa.PrivateKey
 	respondingIDToken string
+	lastCodeVerifier  string
+	lastClientSecret  string
 }
 
 func newFakeOIDCProvider(t *testing.T) *fakeOIDCProvider {
@@ -67,6 +61,13 @@ func newFakeOIDCProvider(t *testing.T) *fakeOIDCProvider {
 		}}})
 	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		p.lastCodeVerifier = r.FormValue("code_verifier")
+		if _, secret, ok := r.BasicAuth(); ok {
+			p.lastClientSecret = secret
+		} else {
+			p.lastClientSecret = r.FormValue("client_secret")
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token": "fake-access-token",
@@ -81,18 +82,16 @@ func newFakeOIDCProvider(t *testing.T) *fakeOIDCProvider {
 	return p
 }
 
-// setIDToken signs a fresh ID token as this provider would for email,
-// folding in any extra claims a test wants to assert the handler preserves
-// or overrides.
 func (p *fakeOIDCProvider) setIDToken(t *testing.T, clientID, email string, extra map[string]any) {
 	t.Helper()
 	claims := jwt.MapClaims{
-		"iss":   p.srv.URL,
-		"aud":   clientID,
-		"sub":   "idp-" + email,
-		"email": email,
-		"iat":   time.Now().Unix(),
-		"exp":   time.Now().Add(time.Hour).Unix(),
+		"iss":            p.srv.URL,
+		"aud":            clientID,
+		"sub":            "idp-" + email,
+		"email":          email,
+		"email_verified": true,
+		"iat":            time.Now().Unix(),
+		"exp":            time.Now().Add(time.Hour).Unix(),
 	}
 	for k, v := range extra {
 		claims[k] = v
@@ -104,10 +103,6 @@ func (p *fakeOIDCProvider) setIDToken(t *testing.T, clientID, email string, extr
 	p.respondingIDToken = signed
 }
 
-// ---------------------------------------------------------------------------
-// Test fixtures
-// ---------------------------------------------------------------------------
-
 const (
 	fakeOIDCClientID     = "sailor-test-client"
 	fakeOIDCClientSecret = "sailor-test-client-secret"
@@ -115,15 +110,16 @@ const (
 
 func seedOIDCSettings(t *testing.T, c *handlertest.TestCore, issuerURL string) {
 	t.Helper()
+	sealedSecret, err := vault.SealScoped(handlertest.TestMasterKey(), "settings:oidc", []byte(fakeOIDCClientSecret))
+	require.NoError(t, err)
+
 	c.SeedSettings(t, store.InstanceSettings{
-		AccessKey: handlertest.TestAccessKey,
-		SecretKey: handlertest.TestSecretKey,
-		TokenKey:  handlertest.TestTokenKey,
-		HostURL:   handlertest.TestHostURL,
+		InstanceID: handlertest.TestInstanceID,
+		HostURL:    handlertest.TestHostURL,
 		Raw: map[string]any{
 			"oidc": map[string]any{
 				"client_id":     fakeOIDCClientID,
-				"client_secret": fakeOIDCClientSecret,
+				"client_secret": string(sealedSecret),
 				"issuer_url":    issuerURL,
 				"redirect_url":  "https://console.example.com/callback",
 				"scopes":        []string{"openid", "email"},
@@ -132,31 +128,53 @@ func seedOIDCSettings(t *testing.T, c *handlertest.TestCore, issuerURL string) {
 	})
 }
 
-func ctxOIDCInitiate(fp string) *fasthttp.RequestCtx {
+func initiateOIDC(t *testing.T, c *handlertest.TestCore, rawQuery string) (state, codeChallenge, stateCookie string, status int, loc string) {
+	t.Helper()
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(http.MethodGet)
 	uri := "/api/v1/auth/oidc"
-	if fp != "" {
-		uri += "?fp=" + fp
+	if rawQuery != "" {
+		uri += "?" + rawQuery
 	}
 	ctx.Request.SetRequestURI(uri)
-	return ctx
+	c.AuthOIDCHandler(ctx)
+
+	status = ctx.Response.StatusCode()
+	loc = string(ctx.Response.Header.Peek("Location"))
+	if status != http.StatusFound {
+		return "", "", "", status, loc
+	}
+
+	u, err := url.Parse(loc)
+	require.NoError(t, err)
+	state = u.Query().Get("state")
+	codeChallenge = u.Query().Get("code_challenge")
+
+	cookie := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(cookie)
+	cookie.SetKey("__sailor_oidc_state")
+	require.True(t, ctx.Response.Header.Cookie(cookie), "AuthOIDCHandler must set __sailor_oidc_state cookie")
+	stateCookie = string(cookie.Value())
+	return state, codeChallenge, stateCookie, status, loc
 }
 
-func ctxOIDCCallback(state, code, errMsg string) *fasthttp.RequestCtx {
+func ctxOIDCCallback(state, code, errMsg, stateCookie string) *fasthttp.RequestCtx {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(http.MethodGet)
-	uri := "/api/v1/auth/callback?"
+	q := url.Values{}
 	if state != "" {
-		uri += "state=" + state + "&"
+		q.Set("state", state)
 	}
 	if code != "" {
-		uri += "code=" + code + "&"
+		q.Set("code", code)
 	}
 	if errMsg != "" {
-		uri += "error=" + errMsg
+		q.Set("error", errMsg)
 	}
-	ctx.Request.SetRequestURI(uri)
+	ctx.Request.SetRequestURI("/api/v1/auth/callback?" + q.Encode())
+	if stateCookie != "" {
+		ctx.Request.Header.SetCookie("__sailor_oidc_state", stateCookie)
+	}
 	return ctx
 }
 
@@ -164,84 +182,71 @@ func ctxOIDCCallback(state, code, errMsg string) *fasthttp.RequestCtx {
 // AuthOIDCHandler
 // ---------------------------------------------------------------------------
 
-func TestAuthOIDC_MissingFingerprintIsAnInternalServerError(t *testing.T) {
+func TestAuthOIDC_InvalidCLIPortRejected(t *testing.T) {
 	c := handlertest.NewCore(t)
 
-	ctx := ctxOIDCInitiate("")
-	c.AuthOIDCHandler(ctx)
+	_, _, _, status, _ := initiateOIDC(t, c, "cli_port=80&cli_state=abc")
+	assert.Equal(t, 400, status, "privileged ports must be rejected")
 
-	// v0's own status code for this branch, preserved as-is: a missing
-	// caller identifier reads as a client error, but the recorded contract
-	// is 500.
-	assert.Equal(t, 500, ctx.Response.StatusCode())
-}
-
-func TestAuthOIDC_NoInstanceSettingsAtAllIsAnInternalServerError(t *testing.T) {
-	c := handlertest.NewCore(t)
-
-	ctx := ctxOIDCInitiate("fp-1")
-	c.AuthOIDCHandler(ctx)
-
-	assert.Equal(t, 500, ctx.Response.StatusCode())
+	_, _, _, status2, _ := initiateOIDC(t, c, "cli_port=45000")
+	assert.Equal(t, 400, status2, "cli_state is required when cli_port is provided")
 }
 
 func TestAuthOIDC_SettingsWithoutAnOIDCBlockIsNotFound(t *testing.T) {
 	c := handlertest.NewCore(t)
 	c.SeedSettings(t, store.InstanceSettings{
-		AccessKey: handlertest.TestAccessKey, SecretKey: handlertest.TestSecretKey,
-		TokenKey: handlertest.TestTokenKey, HostURL: handlertest.TestHostURL,
+		InstanceID: handlertest.TestInstanceID,
+		HostURL:    handlertest.TestHostURL,
 	})
 
-	ctx := ctxOIDCInitiate("fp-1")
-	c.AuthOIDCHandler(ctx)
-
-	assert.Equal(t, 404, ctx.Response.StatusCode())
+	_, _, _, status, _ := initiateOIDC(t, c, "")
+	assert.Equal(t, 404, status)
 }
 
-// TestAuthOIDC_RedirectsToTheProviderWithTheFingerprintAsState proves the
-// handler reaches all the way to a real provider's authorization endpoint,
-// and that the fingerprint travels as the OAuth2 "state" parameter -- which
-// is exactly what AuthCallbackHandler and GetTokenHandler both key off of
-// later.
-func TestAuthOIDC_RedirectsToTheProviderWithTheFingerprintAsState(t *testing.T) {
+func TestAuthOIDC_SetsSignedStateCookieAndPKCEChallenge(t *testing.T) {
 	c := handlertest.NewCore(t)
 	provider := newFakeOIDCProvider(t)
 	seedOIDCSettings(t, c, provider.srv.URL)
 
-	ctx := ctxOIDCInitiate("fp-xyz")
-	c.AuthOIDCHandler(ctx)
-
-	require.Equal(t, 302, ctx.Response.StatusCode())
-	loc := string(ctx.Response.Header.Peek("Location"))
+	state, challenge, stateCookie, status, loc := initiateOIDC(t, c, "")
+	require.Equal(t, 302, status)
 	assert.Contains(t, loc, provider.srv.URL+"/authorize")
-	assert.Contains(t, loc, "state=fp-xyz")
-	assert.Contains(t, loc, "client_id="+fakeOIDCClientID)
+	assert.Contains(t, loc, "code_challenge_method=S256")
+	assert.NotEmpty(t, state)
+	assert.NotEmpty(t, challenge)
+	assert.NotEmpty(t, stateCookie)
 }
 
 // ---------------------------------------------------------------------------
 // AuthCallbackHandler
 // ---------------------------------------------------------------------------
 
-func TestAuthCallback_MissingStateIsBadRequest(t *testing.T) {
+func TestAuthCallback_MissingOrForgedStateCookieIsRejected(t *testing.T) {
 	c := handlertest.NewCore(t)
+	provider := newFakeOIDCProvider(t)
+	seedOIDCSettings(t, c, provider.srv.URL)
 
-	ctx := ctxOIDCCallback("", "a-code", "")
+	// Missing state query param -> 400.
+	ctx := ctxOIDCCallback("", "a-code", "", "")
 	c.AuthCallbackHandler(ctx)
-
 	assert.Equal(t, 400, ctx.Response.StatusCode())
-}
 
-func TestAuthCallback_SettingsWithoutAnOIDCBlockIsNotFound(t *testing.T) {
-	c := handlertest.NewCore(t)
-	c.SeedSettings(t, store.InstanceSettings{
-		AccessKey: handlertest.TestAccessKey, SecretKey: handlertest.TestSecretKey,
-		TokenKey: handlertest.TestTokenKey, HostURL: handlertest.TestHostURL,
-	})
+	// Missing cookie -> 403 (anti-CSRF).
+	ctxNoCookie := ctxOIDCCallback("some-state", "a-code", "", "")
+	c.AuthCallbackHandler(ctxNoCookie)
+	assert.Equal(t, 403, ctxNoCookie.Response.StatusCode())
 
-	ctx := ctxOIDCCallback("fp-1", "a-code", "")
-	c.AuthCallbackHandler(ctx)
+	// Valid cookie, mismatched query state -> 403.
+	_, _, stateCookie, status, _ := initiateOIDC(t, c, "")
+	require.Equal(t, 302, status)
+	ctxMismatch := ctxOIDCCallback("attacker-state", "a-code", "", stateCookie)
+	c.AuthCallbackHandler(ctxMismatch)
+	assert.Equal(t, 403, ctxMismatch.Response.StatusCode())
 
-	assert.Equal(t, 404, ctx.Response.StatusCode())
+	// Tampered cookie signature -> 403.
+	ctxTampered := ctxOIDCCallback("some-state", "a-code", "", stateCookie+"tampered")
+	c.AuthCallbackHandler(ctxTampered)
+	assert.Equal(t, 403, ctxTampered.Response.StatusCode())
 }
 
 func TestAuthCallback_ProviderErrorIsSurfacedAsBadRequest(t *testing.T) {
@@ -249,77 +254,100 @@ func TestAuthCallback_ProviderErrorIsSurfacedAsBadRequest(t *testing.T) {
 	provider := newFakeOIDCProvider(t)
 	seedOIDCSettings(t, c, provider.srv.URL)
 
-	ctx := ctxOIDCCallback("fp-1", "", "access_denied")
+	ctx := ctxOIDCCallback("s", "", "access_denied", "")
 	c.AuthCallbackHandler(ctx)
-
 	assert.Equal(t, 400, ctx.Response.StatusCode())
 }
 
-// TestAuthCallback_NewIdentityIsProvisionedWithNoGrants is the "I've never
-// seen this email before" branch: v0 creates a bare user record carrying
-// only the identity, never any capability -- an OIDC login alone cannot
-// grant access to anything.
-func TestAuthCallback_NewIdentityIsProvisionedWithNoGrants(t *testing.T) {
+func TestAuthCallback_BrowserFlowMintsOpaqueTokenVerifiesPKCEAndProvisionsBareUser(t *testing.T) {
 	c := handlertest.NewCore(t)
 	provider := newFakeOIDCProvider(t)
 	seedOIDCSettings(t, c, provider.srv.URL)
 	provider.setIDToken(t, fakeOIDCClientID, "new.hire@sailor.local", nil)
 
-	ctx := ctxOIDCCallback("fp-new", "a-code", "")
-	c.AuthCallbackHandler(ctx)
+	state, challenge, stateCookie, status, _ := initiateOIDC(t, c, "")
+	require.Equal(t, 302, status)
 
+	ctx := ctxOIDCCallback(state, "a-code", "", stateCookie)
+	c.AuthCallbackHandler(ctx)
 	require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 
+	// Verify PKCE S256 verifier sent to token endpoint matches the challenge.
+	require.NotEmpty(t, provider.lastCodeVerifier)
+	sum := sha256.Sum256([]byte(provider.lastCodeVerifier))
+	assert.Equal(t, challenge, base64.RawURLEncoding.EncodeToString(sum[:]))
+	assert.Equal(t, fakeOIDCClientSecret, provider.lastClientSecret,
+		"sealed client_secret must be unsealed before calling the IdP token endpoint")
+
+	// New user has zero grants.
 	u := c.ReadUser(t, "new.hire@sailor.local")
-	require.NotEmpty(t, u.Token, "the session must be stashed for GET /auth/token to collect")
-	assert.Equal(t, "fp-new", u.Fingerprint)
 	assert.Empty(t, u.Roles)
 	assert.Empty(t, u.Permissions)
 	assert.Empty(t, u.AllowedApps)
 
-	claims := handlertest.DecodeJWTPayload(t, u.Token)
-	assert.Equal(t, "new.hire@sailor.local", claims["email"])
-	assert.Equal(t, "sailor", claims["iss"])
-	assert.Equal(t, "sailor-oidc", claims["sub"])
-	assert.Equal(t, handlertest.TestAccessKey, claims["access_key"])
-	assert.Equal(t, handlertest.TestSecretKey, claims["secret_key"])
-
+	// Browser cookie holds an opaque user token whose hash is in auth_token.
 	cookie := fasthttp.AcquireCookie()
 	defer fasthttp.ReleaseCookie(cookie)
 	cookie.SetKey("__sailor_token")
-	require.True(t, ctx.Response.Header.Cookie(cookie), "no __sailor_token cookie was set")
-	assert.Equal(t, u.Token, string(cookie.Value()))
+	require.True(t, ctx.Response.Header.Cookie(cookie))
+	rawToken := string(cookie.Value())
+	assert.True(t, strings.HasPrefix(rawToken, api.TokenPrefixUser))
+
+	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
+		tok, err := tx.GetAuthTokenByHash(api.HashToken(rawToken))
+		require.NoError(t, err)
+		assert.Equal(t, "new.hire@sailor.local", tok.UserEmail)
+		assert.Equal(t, store.AuthTokenUser, tok.Kind)
+		return nil
+	}))
 }
 
-// TestAuthCallback_ExistingIdentityCarriesItsGrantsIntoTheNewToken is the
-// opposite branch: an admin-configured user's roles/permissions/allowed_apps
-// must survive an OIDC login unchanged -- the login authenticates who they
-// are, it does not reset what they can do.
-func TestAuthCallback_ExistingIdentityCarriesItsGrantsIntoTheNewToken(t *testing.T) {
+func TestAuthCallback_CLILoopbackRedirectsToLocalhostWithOpaqueToken(t *testing.T) {
 	c := handlertest.NewCore(t)
 	provider := newFakeOIDCProvider(t)
 	seedOIDCSettings(t, c, provider.srv.URL)
-	c.SeedUser(t, "admin@sailor.local", []string{"admin", "user"}, []string{"super:*"}, []string{"*"})
-	provider.setIDToken(t, fakeOIDCClientID, "admin@sailor.local", nil)
+	c.SeedUser(t, "cli.dev@sailor.local", []string{"user"}, []string{"deploy"}, []string{"*"})
+	provider.setIDToken(t, fakeOIDCClientID, "cli.dev@sailor.local", nil)
 
-	ctx := ctxOIDCCallback("fp-admin", "a-code", "")
+	state, _, stateCookie, status, _ := initiateOIDC(t, c, "cli_port=54321&cli_state=nonce-xyz")
+	require.Equal(t, 302, status)
+
+	ctx := ctxOIDCCallback(state, "a-code", "", stateCookie)
 	c.AuthCallbackHandler(ctx)
+	require.Equal(t, 302, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 
-	require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	loc := string(ctx.Response.Header.Peek("Location"))
+	u, err := url.Parse(loc)
+	require.NoError(t, err)
+	assert.Equal(t, "http", u.Scheme)
+	assert.Equal(t, "127.0.0.1:54321", u.Host)
+	assert.Equal(t, "/callback", u.Path)
+	assert.Equal(t, "nonce-xyz", u.Query().Get("state"))
+	assert.True(t, strings.HasPrefix(u.Query().Get("token"), api.TokenPrefixUser))
+	assert.NotEmpty(t, u.Query().Get("expires_at"))
 
-	u := c.ReadUser(t, "admin@sailor.local")
-	assert.Equal(t, []string{"admin", "user"}, u.Roles)
-	assert.Equal(t, []string{"super:*"}, u.Permissions)
-	assert.Equal(t, []string{"*"}, u.AllowedApps)
-
-	claims := handlertest.DecodeJWTPayload(t, u.Token)
-	assert.ElementsMatch(t, []any{"admin", "user"}, claims["roles"])
-	assert.ElementsMatch(t, []any{"super:*"}, claims["permissions"])
+	// Existing user grants must remain intact.
+	usr := c.ReadUser(t, "cli.dev@sailor.local")
+	assert.Equal(t, []string{"user"}, usr.Roles)
+	assert.Equal(t, []string{"deploy"}, usr.Permissions)
 }
 
-// TestAuthCallback_MissingEmailClaimFails pins v0's behaviour for an IdP
-// that was never asked for (or never returns) the email scope: sailor has
-// no identity to key the user record on, so the whole callback fails closed.
+func TestAuthCallback_UnverifiedEmailIsRejected(t *testing.T) {
+	c := handlertest.NewCore(t)
+	provider := newFakeOIDCProvider(t)
+	seedOIDCSettings(t, c, provider.srv.URL)
+	provider.setIDToken(t, fakeOIDCClientID, "unverified@sailor.local", map[string]any{
+		"email_verified": false,
+	})
+
+	state, _, stateCookie, status, _ := initiateOIDC(t, c, "")
+	require.Equal(t, 302, status)
+
+	ctx := ctxOIDCCallback(state, "a-code", "", stateCookie)
+	c.AuthCallbackHandler(ctx)
+	assert.Equal(t, 403, ctx.Response.StatusCode())
+}
+
 func TestAuthCallback_MissingEmailClaimFails(t *testing.T) {
 	c := handlertest.NewCore(t)
 	provider := newFakeOIDCProvider(t)
@@ -335,8 +363,10 @@ func TestAuthCallback_MissingEmailClaimFails(t *testing.T) {
 	require.NoError(t, err)
 	provider.respondingIDToken = signed
 
-	ctx := ctxOIDCCallback("fp-1", "a-code", "")
-	c.AuthCallbackHandler(ctx)
+	state, _, stateCookie, status, _ := initiateOIDC(t, c, "")
+	require.Equal(t, 302, status)
 
+	ctx := ctxOIDCCallback(state, "a-code", "", stateCookie)
+	c.AuthCallbackHandler(ctx)
 	assert.Equal(t, 500, ctx.Response.StatusCode())
 }

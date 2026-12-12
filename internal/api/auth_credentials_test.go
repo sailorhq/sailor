@@ -1,11 +1,16 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/sailorhq/sailor/internal/api"
 	"github.com/sailorhq/sailor/internal/api/handlertest"
+	"github.com/sailorhq/sailor/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -23,11 +28,7 @@ func ctxBasicAuth(user, pass string) *fasthttp.RequestCtx {
 	return ctx
 }
 
-// TestAuthBasic_CorrectCredentialsMintAToken proves the one thing that
-// actually matters about this handler: the wire shape is a bare {"token":...}
-// envelope, since that is what every other scenario's {{TOKEN}} placeholder
-// stands in for.
-func TestAuthBasic_CorrectCredentialsMintAToken(t *testing.T) {
+func TestAuthBasic_CorrectCredentialsMintOpaqueToken(t *testing.T) {
 	c := handlertest.NewCore(t)
 	c.SeedUser(t, "dev@sailor.local", []string{"user"}, []string{"create_res"}, []string{"payments_checkout"})
 
@@ -37,17 +38,45 @@ func TestAuthBasic_CorrectCredentialsMintAToken(t *testing.T) {
 	require.Equal(t, 200, ctx.Response.StatusCode())
 
 	var out struct {
-		Token string `json:"token"`
+		Token     string `json:"token"`
+		ExpiresAt string `json:"expires_at"`
 	}
 	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &out))
-	assert.NotEmpty(t, out.Token)
+	assert.True(t, strings.HasPrefix(out.Token, api.TokenPrefixUser),
+		"login must mint an opaque slr_usr_ token, not a JWT")
+	assert.NotEmpty(t, out.ExpiresAt)
+	_, err := time.Parse(time.RFC3339, out.ExpiresAt)
+	assert.NoError(t, err)
 
-	claims := handlertest.DecodeJWTPayload(t, out.Token)
-	assert.Equal(t, "dev@sailor.local", claims["email"])
-	assert.Equal(t, handlertest.TestAccessKey, claims["access_key"],
-		"the minted token carries the instance master key as a claim -- "+
-			"the key-distribution problem decision 6 replaces")
-	assert.Equal(t, handlertest.TestSecretKey, claims["secret_key"])
+	// Verify only the SHA-256 hash is stored in auth_token.
+	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
+		tok, err := tx.GetAuthTokenByHash(api.HashToken(out.Token))
+		require.NoError(t, err)
+		assert.Equal(t, store.AuthTokenUser, tok.Kind)
+		assert.Equal(t, "dev@sailor.local", tok.UserEmail)
+		assert.False(t, tok.Revoked)
+		return nil
+	}))
+}
+
+func TestAuthBasic_LegacySHA256PasswordUpgradesToArgon2idOnLogin(t *testing.T) {
+	c := handlertest.NewCore(t)
+	c.SeedLegacySHA256User(t, "legacy@sailor.local", "old-sha256-pass", []string{"user"}, nil, nil)
+
+	ctx := ctxBasicAuth("legacy@sailor.local", "old-sha256-pass")
+	c.AuthBasicHandler(ctx)
+	require.Equal(t, 200, ctx.Response.StatusCode())
+
+	u := c.ReadUser(t, "legacy@sailor.local")
+	assert.True(t, strings.HasPrefix(u.PasswordArgon2, "$argon2id$"),
+		"successful legacy login must transparently upgrade to Argon2id")
+	assert.Equal(t, [32]byte{}, u.PasswordHash,
+		"legacy unsalted SHA-256 hash must be cleared after upgrade")
+
+	// Second login works against the upgraded Argon2id hash.
+	ctx2 := ctxBasicAuth("legacy@sailor.local", "old-sha256-pass")
+	c.AuthBasicHandler(ctx2)
+	assert.Equal(t, 200, ctx2.Response.StatusCode())
 }
 
 func TestAuthBasic_WrongPasswordIsUnauthorized(t *testing.T) {
@@ -70,147 +99,94 @@ func TestAuthBasic_UnknownUserIsUnauthorized(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// OIDC token pickup
-// ---------------------------------------------------------------------------
-
-func ctxToken(fp, user string) *fasthttp.RequestCtx {
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.Header.SetMethod(http.MethodGet)
-	uri := "/api/v1/auth/token"
-	if fp != "" {
-		uri += "?fp=" + fp
-	}
-	ctx.Request.SetRequestURI(uri)
-	if user != "" {
-		ctx.Request.Header.Set("x-user", user)
-	}
-	return ctx
-}
-
-// TestGetToken_ValidFingerprintReturnsAndClearsTheSession is the pickup's
-// success path, which no scripted capture can reach: the only writer of
-// Token/Fingerprint is the OIDC callback, and nothing short of a real
-// identity provider can drive it. SeedUserWithOIDCSession is the one way to
-// reach this state at all.
-func TestGetToken_ValidFingerprintReturnsAndClearsTheSession(t *testing.T) {
-	c := handlertest.NewCore(t)
-	c.SeedUserWithOIDCSession(t, "dev@sailor.local", "live-session-token", "fp-abc")
-
-	ctx := ctxToken("fp-abc", "dev@sailor.local")
-	c.GetTokenHandler(ctx)
-
-	require.Equal(t, 200, ctx.Response.StatusCode())
-
-	var out struct {
-		Token string `json:"token"`
-	}
-	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &out))
-	assert.Equal(t, "live-session-token", out.Token)
-
-	u := c.ReadUser(t, "dev@sailor.local")
-	assert.Empty(t, u.Token, "the stashed session must not be retrievable a second time")
-	assert.Empty(t, u.Fingerprint)
-}
-
-func TestGetToken_MissingFingerprintIsBadRequest(t *testing.T) {
-	c := handlertest.NewCore(t)
-
-	ctx := ctxToken("", "")
-	c.GetTokenHandler(ctx)
-
-	assert.Equal(t, 400, ctx.Response.StatusCode())
-}
-
-func TestGetToken_MissingUserIsBadRequest(t *testing.T) {
-	c := handlertest.NewCore(t)
-
-	ctx := ctxToken("fp-abc", "")
-	c.GetTokenHandler(ctx)
-
-	assert.Equal(t, 400, ctx.Response.StatusCode())
-}
-
-// TestGetToken_MismatchedFingerprintFailsClosed is also what a user who never
-// completed an OIDC login gets: Fingerprint defaults to "", which cannot
-// equal a non-empty query value, so this path is reachable from a live
-// server with no identity provider at all.
-func TestGetToken_MismatchedFingerprintFailsClosed(t *testing.T) {
-	c := handlertest.NewCore(t)
-	c.SeedUser(t, "dev@sailor.local", []string{"user"}, nil, nil)
-
-	ctx := ctxToken("fp-wrong", "dev@sailor.local")
-	c.GetTokenHandler(ctx)
-
-	// v0's own status code for this branch, preserved exactly: the handler
-	// wraps the mismatch as a generic error and reports it as a 500, not the
-	// 401/403 a reader would expect.
-	assert.Equal(t, 500, ctx.Response.StatusCode())
-}
-
-// ---------------------------------------------------------------------------
 // Password change
 // ---------------------------------------------------------------------------
 
-func ctxChangePassword(user, newPass string) *fasthttp.RequestCtx {
+func ctxChangePassword(user, oldPass, newPass string, principal *api.AuthPrincipal) *fasthttp.RequestCtx {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(http.MethodPost)
 	ctx.Request.Header.Set("x-user", user)
 	ctx.Request.Header.Set("x-pass", newPass)
+	if oldPass != "" {
+		ctx.Request.Header.Set("x-old-pass", oldPass)
+	}
+	if principal != nil {
+		ctx.SetUserValue(api.PrincipalUserValue, principal)
+	}
 	return ctx
 }
 
-// TestChangePassword_SuccessWritesNoBody pins v0's one genuinely unusual
-// success response in this API: literally nothing written, which fasthttp
-// serves as a bare 200 with an empty body. Every other handler in this
-// package calls c.ok or writeJSON; this is the deliberate exception.
-func TestChangePassword_SuccessWritesNoBody(t *testing.T) {
+func TestChangePassword_AdminResetWritesNoBodyAndRevokesSessions(t *testing.T) {
 	c := handlertest.NewCore(t)
 	c.SeedUser(t, "dev@sailor.local", []string{"user"}, nil, nil)
+	_, rawTok := c.SeedUserToken(t, "dev@sailor.local", time.Now().Add(time.Hour))
 
-	ctx := ctxChangePassword("dev@sailor.local", "a-new-password")
+	ctx := ctxChangePassword("dev@sailor.local", "", "a-new-password", handlertest.DefaultTestPrincipal())
 	c.ChangePasswordHandler(ctx)
 
 	assert.Equal(t, 200, ctx.Response.StatusCode())
 	assert.Empty(t, ctx.Response.Body())
+
+	// Old session token must be revoked.
+	require.NoError(t, c.Store.Begin(context.Background(), func(tx store.Tx) error {
+		tok, err := tx.GetAuthTokenByHash(api.HashToken(rawTok))
+		require.NoError(t, err)
+		assert.True(t, tok.Revoked, "password change must revoke existing user sessions")
+		return nil
+	}))
 }
 
 func TestChangePassword_TakesEffectImmediately(t *testing.T) {
 	c := handlertest.NewCore(t)
 	c.SeedUser(t, "dev@sailor.local", []string{"user"}, nil, nil)
 
-	c.ChangePasswordHandler(ctxChangePassword("dev@sailor.local", "a-new-password"))
+	c.ChangePasswordHandler(ctxChangePassword("dev@sailor.local", "", "a-new-password", handlertest.DefaultTestPrincipal()))
 
 	loginOld := ctxBasicAuth("dev@sailor.local", "seeded")
 	c.AuthBasicHandler(loginOld)
-	assert.Equal(t, 401, loginOld.Response.StatusCode(),
-		"the old password must no longer authenticate")
+	assert.Equal(t, 401, loginOld.Response.StatusCode())
 
 	loginNew := ctxBasicAuth("dev@sailor.local", "a-new-password")
 	c.AuthBasicHandler(loginNew)
-	assert.Equal(t, 200, loginNew.Response.StatusCode(),
-		"and the new one must")
+	assert.Equal(t, 200, loginNew.Response.StatusCode())
 }
 
-// TestChangePassword_NoOldPasswordCheck pins a real defect rather than
-// quietly fixing it: anyone who passes this endpoint's RBAC gate can set ANY
-// user's password with no proof they knew the previous one. Fixing it would
-// be a wire change to what the endpoint requires, which is out of scope for
-// reproducing v0's contract.
-func TestChangePassword_NoOldPasswordCheck(t *testing.T) {
+func TestChangePassword_SelfServiceRequiresValidOldPassword(t *testing.T) {
 	c := handlertest.NewCore(t)
 	c.SeedUser(t, "dev@sailor.local", []string{"user"}, nil, nil)
+	c.SeedUser(t, "other@sailor.local", []string{"user"}, nil, nil)
 
-	ctx := ctxChangePassword("dev@sailor.local", "attacker-chosen-password")
-	c.ChangePasswordHandler(ctx)
+	selfPrincipal := &api.AuthPrincipal{
+		Kind:  store.AuthTokenUser,
+		Email: "dev@sailor.local",
+		Roles: []string{api.RoleUser},
+	}
 
-	assert.Equal(t, 200, ctx.Response.StatusCode(),
-		"v0 never asks for the current password before overwriting it")
+	// Non-admin changing someone else's password -> 403.
+	otherCtx := ctxChangePassword("other@sailor.local", "seeded", "new-password-123", selfPrincipal)
+	c.ChangePasswordHandler(otherCtx)
+	assert.Equal(t, 403, otherCtx.Response.StatusCode())
+
+	// Missing x-old-pass -> 400.
+	noOldCtx := ctxChangePassword("dev@sailor.local", "", "new-password-123", selfPrincipal)
+	c.ChangePasswordHandler(noOldCtx)
+	assert.Equal(t, 400, noOldCtx.Response.StatusCode())
+
+	// Wrong x-old-pass -> 401.
+	wrongOldCtx := ctxChangePassword("dev@sailor.local", "wrong", "new-password-123", selfPrincipal)
+	c.ChangePasswordHandler(wrongOldCtx)
+	assert.Equal(t, 401, wrongOldCtx.Response.StatusCode())
+
+	// Correct x-old-pass -> 200.
+	okCtx := ctxChangePassword("dev@sailor.local", "seeded", "new-password-123", selfPrincipal)
+	c.ChangePasswordHandler(okCtx)
+	assert.Equal(t, 200, okCtx.Response.StatusCode())
 }
 
 func TestChangePassword_UnknownUserFails(t *testing.T) {
 	c := handlertest.NewCore(t)
 
-	ctx := ctxChangePassword("nobody@sailor.local", "whatever")
+	ctx := ctxChangePassword("nobody@sailor.local", "", "whatever-new-pass", handlertest.DefaultTestPrincipal())
 	c.ChangePasswordHandler(ctx)
 
 	assert.Equal(t, 500, ctx.Response.StatusCode())

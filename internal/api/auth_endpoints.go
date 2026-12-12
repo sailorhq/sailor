@@ -17,7 +17,6 @@
 package api
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -26,15 +25,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/sailorhq/sailor/internal/contract"
 	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/valyala/fasthttp"
 )
-
-// ClaimsUserValue is the request-context key the middleware stores verified
-// claims under. Exported so the test harness can pre-authenticate a context.
-const ClaimsUserValue = claimsKey
 
 // SuperAdminEmail is the bootstrap account.
 //
@@ -130,39 +125,20 @@ type RBACResponse struct {
 	AllowedApps []string `json:"allowed_apps"`
 }
 
-// GetRBACHandler returns the CALLER's grants, read from their token rather
-// than from storage.
-//
-// The console calls this on every page load as its session check. Reading
-// from the token rather than the store is what makes it a token-validity
-// check — and means a user whose stored grants changed keeps the ones their
-// token was minted with until they sign in again.
+// GetRBACHandler returns the CALLER's live grants loaded from the store by
+// the Authenticated middleware.
 func (c *Core) GetRBACHandler(ctx *fasthttp.RequestCtx) {
-	claims, ok := ctx.UserValue(claimsKey).(jwt.MapClaims)
+	p, ok := principalFrom(ctx)
 	if !ok {
-		c.fail(ctx, http.StatusBadRequest, contract.MsgInvalidToken)
+		c.fail(ctx, http.StatusUnauthorized, contract.MsgInvalidToken)
 		return
 	}
 
 	writeJSON(ctx, http.StatusOK, RBACResponse{
-		Permissions: claimStrings(claims, "permissions"),
-		Roles:       claimStrings(claims, "roles"),
-		AllowedApps: claimStrings(claims, "allowed_apps"),
+		Permissions: p.Permissions,
+		Roles:       p.Roles,
+		AllowedApps: p.AllowedApps,
 	})
-}
-
-func claimStrings(claims jwt.MapClaims, key string) []string {
-	raw, ok := claims[key].([]any)
-	if !ok {
-		return nil
-	}
-	out := make([]string, 0, len(raw))
-	for _, v := range raw {
-		if s, ok := v.(string); ok {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 // --- users ---
@@ -196,7 +172,13 @@ func (c *Core) CreateUserHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	pwd, err := generateID("su", 8)
+	pwd, err := generateID("su", 20)
+	if err != nil {
+		c.fail(ctx, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	argonHash, err := vault.HashPassword(pwd)
 	if err != nil {
 		c.fail(ctx, http.StatusInternalServerError, err.Error())
 		return
@@ -213,12 +195,12 @@ func (c *Core) CreateUserHandler(ctx *fasthttp.RequestCtx) {
 		}
 
 		if err := tx.PutUser(store.User{
-			Email:        req.Email,
-			Username:     req.Email,
-			PasswordHash: sha256.Sum256([]byte(pwd)),
-			Roles:        req.Roles,
-			Permissions:  req.Permissions,
-			AllowedApps:  req.AllowedApps,
+			Email:          req.Email,
+			Username:       req.Email,
+			PasswordArgon2: argonHash,
+			Roles:          req.Roles,
+			Permissions:    req.Permissions,
+			AllowedApps:    req.AllowedApps,
 		}); err != nil {
 			return err
 		}
@@ -237,28 +219,14 @@ func (c *Core) CreateUserHandler(ctx *fasthttp.RequestCtx) {
 	writeJSON(ctx, http.StatusOK, CreateUserResponse{Note: CreateUserNote, Pass: pwd})
 }
 
-// UserResponse is the stored user record on the wire.
-//
-// PasswordHash is served. That is a leak — a [32]byte marshals as 32 JSON
-// integers, and it is an unsalted single-round SHA-256, so anyone who can
-// read a user is a rainbow table away from their password. It is reproduced
-// because the recording has it and compatibility is absolute; retiring it is
-// a registered divergence with a decision behind it, not a silent change.
+// UserResponse is the stored user record on the wire. Password hashes and
+// session tokens are never exposed.
 type UserResponse struct {
-	Email        string   `json:"email"`
-	Username     string   `json:"username"`
-	PasswordHash [32]byte `json:"password"`
-	Permissions  []string `json:"permissions"`
-	Roles        []string `json:"roles"`
-	AllowedApps  []string `json:"allowed_apps"`
-
-	// Token is the stashed OIDC session token, and the sharper of the two
-	// leaks on this endpoint. It is empty most of the time — pickup clears
-	// it — but between the provider callback and that pickup it holds a LIVE
-	// token for this identity, handed to any admin who reads the user.
-	// Neither field is omitempty: both appear as "" in the recording.
-	Token       string `json:"token"`
-	Fingerprint string `json:"fp"`
+	Email       string   `json:"email"`
+	Username    string   `json:"username"`
+	Permissions []string `json:"permissions"`
+	Roles       []string `json:"roles"`
+	AllowedApps []string `json:"allowed_apps"`
 }
 
 // GetUserHandler returns a stored user record.
@@ -286,14 +254,11 @@ func (c *Core) GetUserHandler(ctx *fasthttp.RequestCtx) {
 	}
 
 	writeJSON(ctx, http.StatusOK, UserResponse{
-		Email:        u.Email,
-		Username:     u.Username,
-		PasswordHash: u.PasswordHash,
-		Permissions:  u.Permissions,
-		Roles:        u.Roles,
-		AllowedApps:  u.AllowedApps,
-		Token:        u.Token,
-		Fingerprint:  u.Fingerprint,
+		Email:       u.Email,
+		Username:    u.Username,
+		Permissions: u.Permissions,
+		Roles:       u.Roles,
+		AllowedApps: u.AllowedApps,
 	})
 }
 
@@ -402,48 +367,10 @@ func applyRBACPatch(current, add, del []string) []string {
 	return out
 }
 
-// --- keypair and settings ---
+// --- settings ---
 
-// KeyPair is the instance credential pair.
-type KeyPair struct {
-	AccessKey string `json:"access_key"`
-	SecretKey string `json:"secret_key"`
-}
-
-// GetKeyPairHandler hands out the INSTANCE-WIDE access and secret keys.
-//
-// Not project-scoped despite taking a project in its path: every caller gets
-// the same pair, and that pair decrypts every secret in every project. One
-// compromised consumer therefore yields all of them.
-//
-// This is the endpoint decision 6 replaces with a single scoped app token.
-// Reproduced for now so the SDK keeps working; retiring it is a registered
-// divergence.
-func (c *Core) GetKeyPairHandler(ctx *fasthttp.RequestCtx) {
-	p := extractParams(ctx)
-	if p.Ns == "" || p.App == "" {
-		c.fail(ctx, http.StatusBadRequest, "namespace or app should not be empty")
-		return
-	}
-
-	writeJSON(ctx, http.StatusOK, KeyPair{
-		AccessKey: c.settings.AccessKey,
-		SecretKey: c.settings.SecretKey,
-	})
-}
-
-// GetSettingsHandler returns the instance settings.
-//
-// accessKey and secretKey are deliberately omitted: this is the admin
-// Settings page, not a credential-distribution endpoint, and UpdateSettingsHandler
-// has no code path that reads either field back from this response (they are
-// dedicated store.InstanceSettings fields, untouched by its oidc/s3/rxs/console
-// replace loop), so leaving them out here cannot interact with anything this
-// handler's callers save. A caller that legitimately needs them — the CLI/SDK
-// building a sailor:// URI — uses GET /keypair/{namespace}/{app} instead,
-// which is unaffected by this. TokenKey is separately, permanently absent —
-// it is json:"-" in v0 and must never reach the wire, since it would let a
-// holder mint tokens for any identity.
+// GetSettingsHandler returns the instance settings with embedded secrets
+// (oidc.client_secret, s3.secretKey) redacted to "********".
 func (c *Core) GetSettingsHandler(ctx *fasthttp.RequestCtx) {
 	sctx, cancel := c.storeCtx()
 	defer cancel()
@@ -460,11 +387,9 @@ func (c *Core) GetSettingsHandler(ctx *fasthttp.RequestCtx) {
 		return nil
 	})
 
-	// Built from the preserved raw blocks so the blocks v1 does not model
-	// (oidc, s3, rxs, console, manifest) round-trip exactly as stored.
 	out := map[string]any{}
 	for k, v := range raw {
-		out[k] = v
+		out[k] = redactSettingsBlock(k, v)
 	}
 	for _, k := range []string{"oidc", "s3", "rxs", "console"} {
 		if _, ok := out[k]; !ok {
@@ -475,16 +400,36 @@ func (c *Core) GetSettingsHandler(ctx *fasthttp.RequestCtx) {
 		out["manifest"] = map[string]any{"envs": nil}
 	}
 
-	// hostURL prefers what POST /setting last wrote; c.settings.HostURL is
-	// only the bootstrap value for an instance that has never been updated,
-	// the same way v0's in-process sc.setting starts from bootstrap and is
-	// only ever replaced by that endpoint.
 	out["hostURL"] = c.settings.HostURL
 	if storedHostURL != "" {
 		out["hostURL"] = storedHostURL
 	}
 
 	writeJSON(ctx, http.StatusOK, out)
+}
+
+// redactSettingsBlock clones a settings block map and replaces known secret
+// fields with redactedSecretPlaceholder without mutating stored state.
+func redactSettingsBlock(block string, v any) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	cloned := make(map[string]any, len(m))
+	for k, val := range m {
+		cloned[k] = val
+	}
+	switch block {
+	case "oidc":
+		if cs, ok := cloned["client_secret"].(string); ok && cs != "" {
+			cloned["client_secret"] = redactedSecretPlaceholder
+		}
+	case "s3":
+		if sk, ok := cloned["secretKey"].(string); ok && sk != "" {
+			cloned["secretKey"] = redactedSecretPlaceholder
+		}
+	}
+	return cloned
 }
 
 // --- plugs ---

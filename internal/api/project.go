@@ -19,12 +19,12 @@ package api
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/sailorhq/sailor/internal/store"
 	"github.com/valyala/fasthttp"
 )
@@ -67,15 +67,11 @@ type AppTokenRecord struct {
 	Revoked   bool      `json:"revoked"`
 }
 
-// AppTokenResponse is the record plus the signed token.
-//
-// Token is NOT omitempty and is populated by the list endpoint as well as at
-// creation — so a token remains retrievable forever, contradicting the
-// "shown once" wording in both the CLI and the console. Reproduced because
-// it is the contract.
+// AppTokenResponse is the record plus the raw opaque token, returned ONCE at
+// creation time. Subsequent list calls return AppTokenRecord without Token.
 type AppTokenResponse struct {
 	AppTokenRecord
-	Token string `json:"token"`
+	Token string `json:"token,omitempty"`
 }
 
 // ProjectResponse is the create-project body.
@@ -115,15 +111,12 @@ func (c *Core) CreateProjectHandler(ctx *fasthttp.RequestCtx) {
 			return err
 		}
 
-		tok, err := c.mintAppToken(p.ProjectKey, p.Ns, p.App, DefaultAppTokenNote)
+		tokResp, err := c.mintAppToken(tx, p.ProjectKey, DefaultAppTokenNote)
 		if err != nil {
 			return err
 		}
-		if err := tx.PutAppToken(p.ProjectKey, tok); err != nil {
-			return err
-		}
 
-		minted = appTokenToResponse(tok)
+		minted = tokResp
 
 		return tx.AppendAudit(store.AuditEvent{
 			Timestamp: time.Now(), Username: actorFrom(ctx), Namespace: p.Ns, App: p.App,
@@ -162,13 +155,23 @@ func (c *Core) GetProjectsHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	principal, hasPrincipal := principalFrom(ctx)
+	isSuperAdmin := hasPermission(ctx, PermSuperAdmin)
+
 	out := make([]ProjectListItem, 0, len(projects))
 	for _, pr := range projects {
+		if !isSuperAdmin {
+			if !hasPrincipal {
+				continue
+			}
+			pk := string(store.NewProjectKey(pr.Ns, pr.App))
+			if !isProjectAllowed(principal.AllowedApps, pk, pr.Ns) {
+				continue
+			}
+		}
 		out = append(out, ProjectListItem{
-			Ns:  pr.Ns,
-			App: pr.App,
-			// Every entry carries the instance credentials, so this endpoint
-			// hands them to anyone who can call it.
+			Ns:        pr.Ns,
+			App:       pr.App,
 			SailorURI: c.sailorURI(pr.Ns, pr.App),
 		})
 	}
@@ -223,24 +226,21 @@ func (c *Core) CreateAppTokenHandler(ctx *fasthttp.RequestCtx) {
 	sctx, cancel := c.storeCtx()
 	defer cancel()
 
-	var minted store.AppToken
+	var minted *AppTokenResponse
 	err := c.store.Begin(sctx, func(tx store.Tx) error {
 		if _, err := tx.GetProject(p.ProjectKey); err != nil {
 			return err
 		}
-		tok, err := c.mintAppToken(p.ProjectKey, p.Ns, p.App, req.Note)
+		tokResp, err := c.mintAppToken(tx, p.ProjectKey, req.Note)
 		if err != nil {
 			return err
 		}
-		minted = tok
-		if err := tx.PutAppToken(p.ProjectKey, tok); err != nil {
-			return err
-		}
+		minted = tokResp
 
 		return tx.AppendAudit(store.AuditEvent{
 			Timestamp: time.Now(), Username: actorFrom(ctx), Namespace: p.Ns, App: p.App,
 			Action:  "create_app_token",
-			Details: map[string]any{"token_id": tok.ID, "note": tok.Note},
+			Details: map[string]any{"token_id": tokResp.ID, "note": tokResp.Note},
 		})
 	})
 	if err != nil {
@@ -248,11 +248,11 @@ func (c *Core) CreateAppTokenHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	writeJSON(ctx, http.StatusOK, appTokenToResponse(minted))
+	writeJSON(ctx, http.StatusOK, minted)
 }
 
-// ListAppTokensHandler lists a project's tokens, newest first, INCLUDING the
-// signed token string.
+// ListAppTokensHandler lists a project's app token metadata, newest first.
+// Raw token strings are never stored and never returned after creation.
 func (c *Core) ListAppTokensHandler(ctx *fasthttp.RequestCtx) {
 	p := extractParams(ctx)
 	if p.Ns == "" || p.App == "" {
@@ -274,19 +274,16 @@ func (c *Core) ListAppTokensHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	out := make([]AppTokenResponse, 0, len(tokens))
+	out := make([]AppTokenRecord, 0, len(tokens))
 	for _, tok := range tokens {
-		out = append(out, *appTokenToResponse(tok))
+		out = append(out, appTokenToRecord(tok))
 	}
 
 	writeJSON(ctx, http.StatusOK, out)
 }
 
-// RevokeAppTokenHandler marks a token revoked.
-//
-// An update in place rather than a delete: the record survives for audit, and
-// a presented token can be recognised as one deliberately withdrawn rather
-// than one that never existed.
+// RevokeAppTokenHandler marks an app token revoked in both the per-project
+// audit record and the auth_token index so it is immediately rejected.
 func (c *Core) RevokeAppTokenHandler(ctx *fasthttp.RequestCtx) {
 	p := extractParams(ctx)
 	id, _ := ctx.UserValue("id").(string)
@@ -307,6 +304,9 @@ func (c *Core) RevokeAppTokenHandler(ctx *fasthttp.RequestCtx) {
 		if err := tx.PutAppToken(p.ProjectKey, tok); err != nil {
 			return err
 		}
+		if err := tx.RevokeAuthToken(id); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 
 		return tx.AppendAudit(store.AuditEvent{
 			Timestamp: time.Now(), Username: actorFrom(ctx), Namespace: p.Ns, App: p.App,
@@ -322,72 +322,67 @@ func (c *Core) RevokeAppTokenHandler(ctx *fasthttp.RequestCtx) {
 	c.ok(ctx)
 }
 
-// mintAppToken builds and signs a project-scoped token.
-//
-// It deliberately embeds NO access_key or secret_key claim, unlike a human
-// token. A JWT payload is plainly base64-decodable by anyone holding it, so
-// carrying the instance master key there would hand it out permanently and
-// un-revocably. Holders fetch key material separately instead.
-func (c *Core) mintAppToken(key store.ProjectKey, ns, app, note string) (store.AppToken, error) {
+// mintAppToken generates a 256-bit opaque project-scoped app token, persists
+// only its SHA-256 hash into auth_token and app_token, and returns the raw
+// token once to the caller.
+func (c *Core) mintAppToken(tx store.Tx, key store.ProjectKey, note string) (*AppTokenResponse, error) {
 	id, err := generateID("apptok", 24)
 	if err != nil {
-		return store.AppToken{}, err
+		return nil, err
 	}
 
-	now := time.Now()
+	raw, hash, err := GenerateOpaqueToken(TokenPrefixApp)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
 	expires := now.Add(AppTokenValidity)
 
-	claims := jwt.MapClaims{
-		"iss":          issuerSailor,
-		"sub":          subjectAppToken,
-		"aud":          issuerSailor,
-		"jti":          id,
-		"ns":           ns,
-		"app":          app,
-		"exp":          expires.Unix(),
-		"iat":          now.Unix(),
-		"roles":        []string{RoleUser},
-		"permissions":  []string{},
-		"allowed_apps": []string{string(key)},
+	if err := tx.PutAuthToken(store.AuthToken{
+		ID:         id,
+		TokenHash:  hash,
+		Kind:       store.AuthTokenApp,
+		ProjectKey: key,
+		Note:       note,
+		CreatedAt:  now,
+		ExpiresAt:  expires,
+	}); err != nil {
+		return nil, err
 	}
 
-	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).
-		SignedString([]byte(c.settings.TokenKey))
-	if err != nil {
-		return store.AppToken{}, err
-	}
-
-	return store.AppToken{
+	appTok := store.AppToken{
 		ID:        id,
 		Note:      note,
 		CreatedAt: now,
 		ExpiresAt: expires,
-		Signed:    signed,
+		TokenHash: hash,
+	}
+	if err := tx.PutAppToken(key, appTok); err != nil {
+		return nil, err
+	}
+
+	return &AppTokenResponse{
+		AppTokenRecord: appTokenToRecord(appTok),
+		Token:          raw,
 	}, nil
 }
 
-func appTokenToResponse(t store.AppToken) *AppTokenResponse {
-	return &AppTokenResponse{
-		AppTokenRecord: AppTokenRecord{
-			ID:        t.ID,
-			Note:      t.Note,
-			CreatedAt: t.CreatedAt,
-			ExpiresAt: t.ExpiresAt,
-			Revoked:   t.Revoked,
-		},
-		Token: t.Signed,
+func appTokenToRecord(t store.AppToken) AppTokenRecord {
+	return AppTokenRecord{
+		ID:        t.ID,
+		Note:      t.Note,
+		CreatedAt: t.CreatedAt,
+		ExpiresAt: t.ExpiresAt,
+		Revoked:   t.Revoked,
 	}
 }
 
-// sailorURI builds the connection string the SDK parses.
-//
-// The shape is load-bearing: sailor-go's parseURI requires both a username
-// and a password component and errors without them, so the credentials
-// cannot simply be dropped without breaking every deployed consumer. Narrowing
-// what they grant is the work decision 6 covers.
+// sailorURI builds the credential-less connection URI that identifies the
+// Sailor server host, namespace, and app. Authentication uses SAILOR_TOKEN
+// exclusively; no encryption or instance keys ever appear in the URI.
 func (c *Core) sailorURI(ns, app string) string {
-	return fmt.Sprintf("sailor://%s:%s@%s/%s/%s",
-		c.settings.AccessKey, c.settings.SecretKey, c.settings.HostURL, ns, app)
+	return fmt.Sprintf("sailor://%s/%s/%s", c.settings.HostURL, ns, app)
 }
 
 const idCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"

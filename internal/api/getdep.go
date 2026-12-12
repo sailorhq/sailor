@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/sailorhq/sailor/internal/contract"
 	"github.com/sailorhq/sailor/internal/publish"
 	"github.com/sailorhq/sailor/internal/store"
 	"github.com/valyala/fasthttp"
@@ -158,7 +159,11 @@ func (c *Core) GetDeploymentContentHandler(ctx *fasthttp.RequestCtx) {
 
 	content := release.Content
 	if resource.Encrypted {
-		content, err = publish.Decrypt(content, c.settings.SecretKey, c.settings.AccessKey)
+		if !hasPermission(ctx, PermViewEncrypted, PermDeployEncrypted, PermSuperAdmin) {
+			c.fail(ctx, http.StatusForbidden, contract.MsgInsufficientPerms)
+			return
+		}
+		content, err = publish.Decrypt(content, c.settings.MasterKey, SecretScope(p.ProjectKey, p.ResourceName))
 		if err != nil {
 			c.fail(ctx, http.StatusInternalServerError, err.Error())
 			return

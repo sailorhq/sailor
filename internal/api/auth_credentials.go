@@ -18,76 +18,111 @@ package api
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/sailorhq/sailor/internal/contract"
 	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/valyala/fasthttp"
 )
 
 // --- basic login ---
 
-// LoginResponse carries a freshly minted human token.
-//
-// Fingerprint is NEVER set by either handler that returns this -- v0's
-// pkg/core/v1.LoginResponse carries it for a THIRD caller this package does
-// not implement, and both AuthBasicHandler and GetTokenHandler simply leave
-// it at its zero value. It still has to be present on the wire: the field
-// has no omitempty in v0, so "fp" is a key callers can rely on seeing.
+// LoginResponse carries a freshly minted opaque user session token.
 type LoginResponse struct {
 	Token       string `json:"token"`
-	Fingerprint string `json:"fp"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
+	Fingerprint string `json:"fp,omitempty"`
 }
 
-// AuthBasicHandler exchanges x-user/x-pass credentials for a JWT.
-//
-// UNAUTHENTICATED by design — it is one of the three routes in this API that
-// present credentials in their own headers rather than an existing token,
-// because this is where a token comes from in the first place. The CLI's
-// `sailor login` and this package's own capture tooling both call it.
-//
-// The minted token embeds access_key and secret_key as claims. A JWT payload
-// is plainly base64-decodable by anyone holding it, so this hands out the
-// instance master key to every human login — the problem decision 6 replaces
-// with a single scoped app token. Reproduced because it is the contract.
+// verifyUserPassword checks pass against Argon2id first, falling back to the
+// legacy SHA-256 hash when a migrated user has not yet logged in since cutover.
+func verifyUserPassword(u store.User, pass []byte) (ok bool, needsUpgrade bool) {
+	if u.PasswordArgon2 != "" {
+		valid, err := vault.VerifyPassword(string(pass), u.PasswordArgon2)
+		return err == nil && valid, false
+	}
+	var zero [32]byte
+	if u.PasswordHash != zero {
+		sum := sha256.Sum256(pass)
+		if subtle.ConstantTimeCompare(sum[:], u.PasswordHash[:]) == 1 {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+// AuthBasicHandler exchanges x-user/x-pass credentials for an opaque user
+// bearer token stored as a SHA-256 hash in auth_token. Legacy SHA-256 password
+// hashes are transparently upgraded to Argon2id upon successful verification.
 func (c *Core) AuthBasicHandler(ctx *fasthttp.RequestCtx) {
-	username := string(ctx.Request.Header.Peek("x-user"))
+	username := strings.TrimSpace(string(ctx.Request.Header.Peek("x-user")))
 	pass := ctx.Request.Header.Peek("x-pass")
+
+	if username == "" || len(pass) == 0 {
+		c.fail(ctx, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
 
 	sctx, cancel := c.storeCtx()
 	defer cancel()
 
-	var token string
+	var (
+		rawToken  string
+		expiresAt time.Time
+	)
 	err := c.store.Begin(sctx, func(tx store.Tx) error {
 		u, err := tx.GetUser(username)
 		if err != nil {
-			return errors.New("no such user")
-		}
-		if sha256.Sum256(pass) != u.PasswordHash {
 			return errors.New("invalid credentials")
 		}
 
-		now := time.Now()
-		signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-			"iss":          issuerSailor,
-			"sub":          subjectBasic,
-			"aud":          issuerSailor,
-			"exp":          now.Add(HumanTokenValidity).Unix(),
-			"iat":          now.Unix(),
-			"email":        u.Email,
-			"roles":        u.Roles,
-			"permissions":  u.Permissions,
-			"allowed_apps": u.AllowedApps,
-			"access_key":   c.settings.AccessKey,
-			"secret_key":   c.settings.SecretKey,
-		}).SignedString([]byte(c.settings.TokenKey))
+		ok, needsUpgrade := verifyUserPassword(u, pass)
+		if !ok {
+			return errors.New("invalid credentials")
+		}
+
+		if needsUpgrade {
+			argonHash, err := vault.HashPassword(string(pass))
+			if err != nil {
+				return errors.New("error while upgrading credentials")
+			}
+			u.PasswordArgon2 = argonHash
+			u.PasswordHash = [32]byte{}
+			if err := tx.PutUser(u); err != nil {
+				return err
+			}
+		}
+
+		tokID, err := generateID("usrtok", 24)
+		if err != nil {
+			return errors.New("error while creating token")
+		}
+		raw, hash, err := GenerateOpaqueToken(TokenPrefixUser)
 		if err != nil {
 			return errors.New("error while creating token")
 		}
 
-		token = signed
+		now := time.Now().UTC()
+		expires := now.Add(HumanTokenValidity)
+
+		if err := tx.PutAuthToken(store.AuthToken{
+			ID:        tokID,
+			TokenHash: hash,
+			Kind:      store.AuthTokenUser,
+			UserEmail: u.Email,
+			CreatedAt: now,
+			ExpiresAt: expires,
+		}); err != nil {
+			return err
+		}
+
+		rawToken = raw
+		expiresAt = expires
 		return nil
 	})
 	if err != nil {
@@ -95,107 +130,105 @@ func (c *Core) AuthBasicHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	writeJSON(ctx, http.StatusOK, LoginResponse{Token: token})
-}
-
-// --- OIDC token pickup ---
-
-// GetTokenHandler hands over a stashed OIDC session token and clears it.
-//
-// UNAUTHENTICATED: the caller has no x-token yet — the token being picked up
-// IS the x-token every other route requires. x-user plus the fp query
-// parameter (the fingerprint the callback stashed alongside it) stand in for
-// credentials instead.
-//
-// Nothing in v1 writes Token/Fingerprint onto a user yet — that is the OIDC
-// callback's job, and the callback needs a live identity provider to script
-// at all. So this handler's error paths are captured from a live v0 server,
-// but its success path is proven by a handler test that seeds a user with
-// SeedUserWithOIDCSession, which is the only way to reach that state without
-// one.
-func (c *Core) GetTokenHandler(ctx *fasthttp.RequestCtx) {
-	fingerprint := string(ctx.QueryArgs().Peek("fp"))
-	if fingerprint == "" {
-		c.fail(ctx, http.StatusBadRequest, "unknown caller")
-		return
-	}
-
-	username := string(ctx.Request.Header.Peek("x-user"))
-	if username == "" {
-		c.fail(ctx, http.StatusBadRequest, "invalid request")
-		return
-	}
-
-	sctx, cancel := c.storeCtx()
-	defer cancel()
-
-	var token string
-	err := c.store.Begin(sctx, func(tx store.Tx) error {
-		u, err := tx.GetUser(username)
-		if err != nil {
-			return err
-		}
-		if u.Fingerprint != fingerprint {
-			return errors.New("unable to verify authenticity")
-		}
-
-		token = u.Token
-		u.Token = ""
-		u.Fingerprint = ""
-		return tx.PutUser(u)
+	writeJSON(ctx, http.StatusOK, LoginResponse{
+		Token:     rawToken,
+		ExpiresAt: expiresAt.Format(time.RFC3339),
 	})
-	if err != nil {
-		// v0's own status code for this branch, preserved as-is: a mismatch
-		// here is as much a client error as a 400, but the recorded contract
-		// is 500 and compatibility is absolute.
-		c.fail(ctx, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	writeJSON(ctx, http.StatusOK, LoginResponse{Token: token})
 }
 
 // --- password change ---
 
-// ChangePasswordHandler overwrites a user's password hash.
+var (
+	errInvalidOldPass = errors.New("invalid current password")
+	errUserNotFound   = errors.New("User not found")
+)
+
+// ChangePasswordHandler updates a user's password to a new Argon2id hash and
+// revokes all existing sessions for that user.
 //
-// No old-password check: anyone who can reach this endpoint (admin role,
-// super:* permission) can set ANY user's password with no proof they knew
-// the previous one. Reproduced as a known defect rather than quietly fixed —
-// fixing it is a wire change to what the endpoint requires.
-//
-// On success this writes NOTHING: no status set, no body encoded, which
-// fasthttp serves as a bare 200 with an empty body. That is v0's actual
-// behaviour, not an oversight here — every other handler in this package
-// calls c.ok or writeJSON on success, and this is the one exception,
-// preserved because the recorded vector has no envelope to compare against.
+// Authorization rules:
+//   - Callers with super:* may reset any user's password without x-old-pass.
+//   - Non-admin callers may only change their own password (x-user == caller
+//     email) and MUST present a valid x-old-pass header.
 func (c *Core) ChangePasswordHandler(ctx *fasthttp.RequestCtx) {
-	username := ctx.Request.Header.Peek("x-user")
-	pass := ctx.Request.Header.Peek("x-pass")
+	principal, ok := principalFrom(ctx)
+	if !ok {
+		c.fail(ctx, http.StatusForbidden, contract.MsgInsufficientPerms)
+		return
+	}
+
+	username := strings.TrimSpace(string(ctx.Request.Header.Peek("x-user")))
+	newPass := ctx.Request.Header.Peek("x-pass")
+	oldPass := ctx.Request.Header.Peek("x-old-pass")
+
+	if username == "" {
+		c.fail(ctx, http.StatusBadRequest, "x-user header is required")
+		return
+	}
+	if len(newPass) == 0 {
+		c.fail(ctx, http.StatusBadRequest, "x-pass header is required")
+		return
+	}
+
+	isAdmin := hasPermission(ctx, PermSuperAdmin)
+	if !isAdmin {
+		if !strings.EqualFold(username, principal.Email) {
+			c.fail(ctx, http.StatusForbidden, contract.MsgInsufficientPerms)
+			return
+		}
+		if len(oldPass) == 0 {
+			c.fail(ctx, http.StatusBadRequest, "x-old-pass header is required")
+			return
+		}
+	}
 
 	sctx, cancel := c.storeCtx()
 	defer cancel()
 
 	err := c.store.Begin(sctx, func(tx store.Tx) error {
-		u, err := tx.GetUser(string(username))
+		u, err := tx.GetUser(username)
 		if err != nil {
-			return errors.New("User not found")
+			if errors.Is(err, store.ErrNotFound) {
+				return errUserNotFound
+			}
+			return err
 		}
-		u.PasswordHash = sha256.Sum256(pass)
+
+		if !isAdmin {
+			if valid, _ := verifyUserPassword(u, oldPass); !valid {
+				return errInvalidOldPass
+			}
+		}
+
+		argonHash, err := vault.HashPassword(string(newPass))
+		if err != nil {
+			return err
+		}
+
+		u.PasswordArgon2 = argonHash
+		u.PasswordHash = [32]byte{}
 		if err := tx.PutUser(u); err != nil {
+			return err
+		}
+
+		if err := tx.RevokeUserTokens(u.Email); err != nil {
 			return err
 		}
 
 		return tx.AppendAudit(store.AuditEvent{
 			Timestamp: time.Now(), Username: actorFrom(ctx),
 			Action:  "change_password",
-			Details: map[string]any{"target_user": string(username)},
+			Details: map[string]any{"target_user": username},
 		})
 	})
 	if err != nil {
+		if errors.Is(err, errInvalidOldPass) {
+			c.fail(ctx, http.StatusUnauthorized, err.Error())
+			return
+		}
 		c.fail(ctx, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	// Deliberately no response: see the doc comment above.
+	// Bare 200 preserved for wire compatibility with existing clients.
 }

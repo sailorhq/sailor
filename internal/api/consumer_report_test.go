@@ -182,3 +182,37 @@ func TestListConsumers_ClassifiesOldReportAsStale(t *testing.T) {
 	assert.Equal(t, 1, resp.StaleCount)
 	assert.Equal(t, "stale", resp.Consumers[0].Status)
 }
+
+func TestListConsumers_EncryptedResourceMatchesPlaintextDigest(t *testing.T) {
+	c := handlertest.NewCore(t, handlertest.WithProject("payments", "checkout"))
+	c.SeedResource(t, "secrets", true)
+
+	create := c.Ctx(t, http.MethodPut, "payments", "checkout", "secrets",
+		[]byte(`{"desc":"v1","secret_data":{"api_key":"shh"},"local_version":0}`))
+	c.CreateDeploymentHandler(create)
+	require.Equal(t, 200, create.Response.StatusCode())
+
+	deploy := c.Ctx(t, http.MethodPost, "payments", "checkout", "secrets", []byte(`{"version":"1"}`))
+	c.DeployResourceHandler(deploy)
+	require.Equal(t, 200, deploy.Response.StatusCode())
+
+	// Consumer receives server-decrypted JSON and reports sha256(plaintextJSON).
+	plainDigest := store.Digest([]byte(`{"api_key":"shh"}`))
+	body, err := json.Marshal(api.ConsumerReportRequest{
+		Consumer: "app-pod-1", Version: "1", Digest: plainDigest,
+	})
+	require.NoError(t, err)
+	reportCtx := c.Ctx(t, http.MethodPost, "payments", "checkout", "secrets", body)
+	c.ReportConsumerHandler(reportCtx)
+	require.Equal(t, 200, reportCtx.Response.StatusCode())
+
+	listCtx := c.Ctx(t, http.MethodGet, "payments", "checkout", "secrets", nil)
+	c.ListConsumersHandler(listCtx)
+	require.Equal(t, 200, listCtx.Response.StatusCode())
+
+	var resp api.ConsumersResponse
+	require.NoError(t, json.Unmarshal(listCtx.Response.Body(), &resp))
+	require.Len(t, resp.Consumers, 1)
+	assert.Equal(t, 1, resp.ConfirmedCount)
+	assert.Equal(t, "confirmed", resp.Consumers[0].Status)
+}

@@ -66,6 +66,11 @@ func (c *Core) CreateResourceHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	if req.Encrypted && !hasPermission(ctx, PermCreateEncrypted, PermSuperAdmin) {
+		c.fail(ctx, http.StatusForbidden, contract.MsgInsufficientPerms)
+		return
+	}
+
 	// v0 defaults the WHOLE setting block to {lang:"json", signals:nil} only
 	// when the caller omits "setting" entirely -- not whenever Lang happens
 	// to be empty. A caller that sends an explicit but empty lang gets that
@@ -180,10 +185,14 @@ func (c *Core) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 			return err
 		}
 
-		if resource.Encrypted && len(req.SecretData) == 0 {
-			return &validationError{msg: "cannot create deployment with empty secret_data for an encrypted resource"}
-		}
-		if !resource.Encrypted && req.Data == "" {
+		if resource.Encrypted {
+			if !hasPermission(ctx, PermCreateEncrypted, PermSuperAdmin) {
+				return errForbidden
+			}
+			if len(req.SecretData) == 0 {
+				return &validationError{msg: "cannot create deployment with empty secret_data for an encrypted resource"}
+			}
+		} else if req.Data == "" {
 			return &validationError{msg: contract.MsgEmptyData}
 		}
 
@@ -197,17 +206,15 @@ func (c *Core) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 					normalizeLang(resource.Lang), err.Error())}
 			}
 		} else {
-			// Envelope-encrypt, mirroring v0's createdep.go exactly: a DEK per
-			// value, each DEK wrapped by a KEK derived from the instance's own
-			// key material. req.SecretData is used for Gatekeeper validation
-			// above (on the plaintext) and, separately, here for what is
-			// actually persisted -- the two must never be conflated, or either
-			// Gatekeeper would see ciphertext or storage would get plaintext.
-			encrypted, err := vault.EncryptSecretData(req.SecretData, c.settings.SecretKey, c.settings.AccessKey)
+			plainJSON, err := json.Marshal(req.SecretData)
+			if err != nil {
+				return fmt.Errorf("marshalling secret data: %w", err)
+			}
+			sealed, err := vault.SealScoped(c.settings.MasterKey, SecretScope(p.ProjectKey, p.ResourceName), plainJSON)
 			if err != nil {
 				return fmt.Errorf("encrypting secret data: %w", err)
 			}
-			content = encrypted
+			content = sealed
 		}
 
 		if blocking, warn, gkErr := c.runResourceGatekeeper(resource, content, req.SecretData); gkErr != nil {
@@ -239,6 +246,10 @@ func (c *Core) CreateDeploymentHandler(ctx *fasthttp.RequestCtx) {
 	})
 
 	if err != nil {
+		if errors.Is(err, errForbidden) {
+			c.fail(ctx, http.StatusForbidden, contract.MsgInsufficientPerms)
+			return
+		}
 		var verr *validationError
 		if errors.As(err, &verr) {
 			c.fail(ctx, http.StatusBadRequest, verr.msg)
@@ -337,12 +348,24 @@ func (c *Core) DeployResourceHandler(ctx *fasthttp.RequestCtx) {
 	}
 
 	// DECRYPT: plugs receive plaintext, never ciphertext -- "Sailor decrypts,
-	// not the plug" (see internal/publish.Decrypt).
+	// not the plug" (see internal/publish.Decrypt). Encrypted deploys also
+	// require explicit deploy_encrypted (or super:*) permission.
 	plainContent := planContent
+	var secretData map[string]string
 	if resource.Encrypted {
-		plainContent, err = publish.Decrypt(planContent, c.settings.SecretKey, c.settings.AccessKey)
+		if !hasPermission(ctx, PermDeployEncrypted, PermSuperAdmin) {
+			c.fail(ctx, http.StatusForbidden, contract.MsgInsufficientPerms)
+			return
+		}
+		plainContent, err = publish.Decrypt(planContent, c.settings.MasterKey, SecretScope(p.ProjectKey, p.ResourceName))
 		if err != nil {
 			c.log.Error("decrypting resource for publish",
+				zap.String("resource", p.ResourceName), zap.Error(err))
+			c.fail(ctx, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := json.Unmarshal(plainContent, &secretData); err != nil {
+			c.log.Error("decoding decrypted secret data for publish",
 				zap.String("resource", p.ResourceName), zap.Error(err))
 			c.fail(ctx, http.StatusInternalServerError, err.Error())
 			return
@@ -399,7 +422,18 @@ func (c *Core) DeployResourceHandler(ctx *fasthttp.RequestCtx) {
 			return err
 		}
 
-		blocking, warn, gkErr := c.runResourceGatekeeper(resource, live.Content, nil)
+		liveSecretData := secretData
+		if resource.Encrypted && liveSecretData == nil {
+			livePlain, decErr := publish.Decrypt(live.Content, c.settings.MasterKey, SecretScope(p.ProjectKey, p.ResourceName))
+			if decErr != nil {
+				return decErr
+			}
+			if uErr := json.Unmarshal(livePlain, &liveSecretData); uErr != nil {
+				return uErr
+			}
+		}
+
+		blocking, warn, gkErr := c.runResourceGatekeeper(resource, live.Content, liveSecretData)
 		if gkErr != nil {
 			return gkErr
 		}
@@ -484,6 +518,8 @@ func newIntentID() string {
 type validationError struct{ msg string }
 
 func (e *validationError) Error() string { return e.msg }
+
+var errForbidden = errors.New("forbidden")
 
 // actorFrom returns the authenticated user's identity for attribution.
 //

@@ -23,6 +23,7 @@ import (
 
 	"github.com/sailorhq/sailor/internal/contract"
 	"github.com/sailorhq/sailor/internal/store"
+	"github.com/sailorhq/sailor/pkg/vault"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
 )
@@ -71,6 +72,20 @@ func (c *Core) GetResourceHandler(ctx *fasthttp.RequestCtx) {
 		// client that reads the header on a non-200 still gets the truth.
 		ctx.Response.Header.Set("x-resource-encrypted", strconv.FormatBool(resource.Encrypted))
 
+		if resource.Encrypted {
+			principal, ok := principalFrom(ctx)
+			if !ok {
+				return errForbidden
+			}
+			// App tokens are already scoped to this single project by the
+			// Authenticated middleware; human callers must additionally hold
+			// an explicit encrypted-read permission.
+			if principal.Kind != store.AuthTokenApp &&
+				!hasPermission(ctx, PermViewEncrypted, PermDeployEncrypted, PermSuperAdmin) {
+				return errForbidden
+			}
+		}
+
 		active, err = tx.ActiveVersion(p.ProjectKey, p.ResourceName)
 		if err != nil {
 			return err
@@ -86,6 +101,9 @@ func (c *Core) GetResourceHandler(ctx *fasthttp.RequestCtx) {
 	})
 
 	switch {
+	case errors.Is(err, errForbidden):
+		c.fail(ctx, http.StatusForbidden, contract.MsgInsufficientPerms)
+		return
 	case errors.Is(err, errNeverDeployed):
 		c.fail(ctx, http.StatusNotFound, contract.MsgResourceNeverDeployed)
 		return
@@ -114,11 +132,22 @@ func (c *Core) GetResourceHandler(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// An encrypted resource's stored content is already the JSON
-	// map[string]SecretRecord the client expects, so it is passed through
-	// unchanged rather than decoded and re-encoded.
+	// Server-side decryption: unseal the per-project/resource scoped envelope
+	// and return plaintext JSON over TLS. Clients never receive master key
+	// material.
+	plain, err := vault.OpenScoped(c.settings.MasterKey, SecretScope(p.ProjectKey, p.ResourceName), release.Content)
+	if err != nil {
+		c.log.Error("decrypting resource",
+			zap.String("project", string(p.ProjectKey)),
+			zap.String("resource", p.ResourceName),
+			zap.Error(err))
+		c.fail(ctx, http.StatusInternalServerError, "unable to decrypt resource")
+		return
+	}
+
+	ctx.Response.Header.Set("x-resource-decrypted", "true")
 	ctx.SetStatusCode(http.StatusOK)
-	ctx.SetBody(release.Content)
+	ctx.SetBody(plain)
 }
 
 // errNeverDeployed distinguishes "exists but unpublished" from a storage
