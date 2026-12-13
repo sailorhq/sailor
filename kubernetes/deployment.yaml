@@ -1,0 +1,123 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sailor
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sailor
+  namespace: sailor
+---
+# Replace placeholder values before applying, or sync this Secret via
+# External Secrets Operator / SOPS / SealedSecrets in GitOps environments.
+# Provide EITHER SAILOR_MONGO_URI (MongoDB replica set) OR SAILOR_PG_DSN (PostgreSQL).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sailor-env
+  namespace: sailor
+type: Opaque
+stringData:
+  # Required: 32-byte base64 key, e.g. `openssl rand -base64 32`
+  SAILOR_MASTER_KEY: "REPLACE_WITH_BASE64_32_BYTE_MASTER_KEY"
+
+  # Option A — MongoDB (must run as a replica set for ACID transactions):
+  SAILOR_STORE_BACKEND: "mongo"
+  SAILOR_MONGO_URI: "mongodb://user:pass@mongo-0.mongo.sailor.svc.cluster.local:27017,mongo-1.mongo.sailor.svc.cluster.local:27017/?replicaSet=rs0"
+  SAILOR_MONGO_DB: "sailor"
+
+  # Option B — PostgreSQL (uncomment and set SAILOR_STORE_BACKEND: "postgres", removing SAILOR_MONGO_* above):
+  # SAILOR_STORE_BACKEND: "postgres"
+  # SAILOR_PG_DSN: "postgres://sailor:password@postgres.sailor.svc.cluster.local:5432/sailor?sslmode=require"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sailor
+  namespace: sailor
+  labels:
+    app.kubernetes.io/name: sailor
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sailor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sailor
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "7766"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: sailor
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sailor
+          image: sailorhq/sailor:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 7766
+              protocol: TCP
+          env:
+            - name: SAILOR_PORT
+              value: ":7766"
+            # Public host[:port] embedded into credential-less `sailor://<host>/<ns>/<app>` URIs
+            - name: SAILOR_HOST_URL
+              value: "sailor.sailor.svc.cluster.local:7766"
+            - name: SAILOR_LOG_FORMAT
+              value: "json"
+          envFrom:
+            - secretRef:
+                name: sailor-env
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sailor
+  namespace: sailor
+  labels:
+    app.kubernetes.io/name: sailor
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sailor
+  ports:
+    - name: http
+      port: 7766
+      targetPort: http
+      protocol: TCP

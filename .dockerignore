@@ -2,17 +2,32 @@
 .git
 .gitignore
 
-# Node.js
+# Legacy / large release archives & local state
+release/
+sails/
+docs/
+assets/
+_scripts/
+kubernetes/
+README.md
+VULN.md
+
+# Secrets, certs, and migration outputs (never enter build context)
+*.key
+*.crt
+*.pem
+*migrated*tokens*.json
+.env
+.env.*
+
+# Node.js / Console
 node_modules
+admin/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# React build artifacts
-admin/dist
-admin/node_modules
-
-# Go
+# Go build & test artifacts
 *.exe
 *.exe~
 *.dll
@@ -21,33 +36,24 @@ admin/node_modules
 *.test
 *.out
 go.work
+sailor
+sailor-migrate
+__debug_bin*
 
-# IDE
+# IDE & OS
 .vscode
 .idea
 *.swp
 *.swo
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs & temp
 *.log
-
-# Runtime data
 pids
 *.pid
 *.seed
 *.pid.lock
-
-# Coverage directory used by tools like istanbul
 coverage
-
-# Temporary folders
 tmp/
 temp/
-
-# Build artifacts
-sailor
-__debug_bin* 

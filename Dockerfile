@@ -1,70 +1,43 @@
-# Use Node.js image for building the React app
-# FROM node:20-slim AS react-builder
+# syntax=docker/dockerfile:1
 
-# Set the working directory
-# WORKDIR /app
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
 
-# Copy package files for React app
-# COPY admin/package.json admin/bun.lockb ./
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG VERSION=1.0.0
 
-# Install dependencies
-# RUN npm install -g bun && bun install
+WORKDIR /src
 
-# Copy React source code
-# COPY admin/ .
-
-# Build the React app
-# RUN bun run build
-
-# Use the official Go image as the base image for building the Go app
-FROM golang:1.25.6-alpine AS go-builder
-
-# Set the working directory
-WORKDIR /app
-
-# Copy go mod and sum files
+# Cache module downloads independently of source changes.
 COPY go.mod go.sum ./
-
-# Download dependencies
 RUN go mod download
 
-# Copy the source code
-COPY . .
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY pkg/ ./pkg/
 
-# Copy the built React app from the previous stage
-# COPY --from=react-builder /app/dist ./cmd/sailor/console
+# Build stateless v1 server and one-shot MongoDB migration tool.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
+    -o /out/sailor ./cmd/sailor && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" \
+    -o /out/sailor-migrate ./cmd/sailor-migrate
 
-# Build the application
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o sailor ./cmd/sailor
+FROM alpine:3.21
 
-# Use a minimal alpine image for the final stage
-FROM alpine:latest
-
-# Install ca-certificates for HTTPS requests
-RUN apk --no-cache add ca-certificates
-
-# Create a non-root user
-RUN addgroup -g 1001 -S sailor && \
+RUN apk --no-cache add ca-certificates tzdata && \
+    addgroup -g 1001 -S sailor && \
     adduser -u 1001 -S sailor -G sailor
 
-# Set the working directory
 WORKDIR /app
 
-# Copy the binary from the builder stage
-COPY --from=go-builder /app/sailor .
+COPY --from=builder --chown=1001:1001 /out/sailor /app/sailor
+COPY --from=builder --chown=1001:1001 /out/sailor-migrate /app/sailor-migrate
 
-# Create the sails directory
-RUN mkdir -p /app/sails && \
-    chown -R sailor:sailor /app
+# Numeric UID:GID satisfies Kubernetes securityContext.runAsNonRoot checks.
+USER 1001:1001
 
-# Switch to the non-root user
-USER sailor
-
-# Create a volume for the sails directory
-VOLUME ["/app/sails"]
-
-# Expose port 7766
 EXPOSE 7766
 
-# Run the application
-CMD ["./sailor"]
+ENTRYPOINT ["/app/sailor"]

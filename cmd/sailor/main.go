@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -63,24 +64,130 @@ const (
 // Version is the running build, set via -ldflags "-X main.Version=...".
 var Version string
 
-func getenv(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
 	}
-	return def
+	return ""
+}
+
+func buildLogger(format string, devInsecure bool) (*zap.Logger, error) {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "console", "dev", "development":
+		return zap.NewDevelopment()
+	case "json", "prod", "production":
+		return zap.NewProduction()
+	default:
+		if devInsecure {
+			return zap.NewDevelopment()
+		}
+		return zap.NewProduction()
+	}
+}
+
+type storeConfig struct {
+	backend  string
+	pgDSN    string
+	mongoURI string
+	mongoDB  string
+}
+
+// resolveStoreConfig selects and validates the storage backend (mongo or
+// postgres) from environment variables:
+//   - If SAILOR_STORE_BACKEND is omitted, it auto-selects mongo when
+//     SAILOR_MONGO_URI is set, or postgres when SAILOR_PG_DSN / SAILOR_V1_PG_DSN
+//     is set (and errors if both or neither are set).
+//   - Localhost fallback connection strings are used ONLY when devInsecure is
+//     true, so containerized/Kubernetes deployments fail fast with a clear
+//     error if the database URI/DSN is missing.
+func resolveStoreConfig(lookup func(string) string, devInsecure bool) (storeConfig, error) {
+	backend := strings.ToLower(strings.TrimSpace(lookup("SAILOR_STORE_BACKEND")))
+	pgDSN := strings.TrimSpace(lookup("SAILOR_PG_DSN"))
+	if pgDSN == "" {
+		pgDSN = strings.TrimSpace(lookup("SAILOR_V1_PG_DSN"))
+	}
+	mongoURI := strings.TrimSpace(lookup("SAILOR_MONGO_URI"))
+	mongoDB := strings.TrimSpace(lookup("SAILOR_MONGO_DB"))
+	if mongoDB == "" {
+		mongoDB = "sailor"
+	}
+
+	if backend == "" {
+		switch {
+		case mongoURI != "" && pgDSN != "":
+			return storeConfig{}, errors.New("both SAILOR_MONGO_URI and SAILOR_PG_DSN are set; specify SAILOR_STORE_BACKEND=mongo or postgres explicitly")
+		case mongoURI != "":
+			backend = backendMongo
+		case pgDSN != "":
+			backend = backendPostgres
+		case devInsecure:
+			backend = backendPostgres
+		default:
+			return storeConfig{}, errors.New("no database configured: set SAILOR_MONGO_URI (for MongoDB) or SAILOR_PG_DSN / SAILOR_V1_PG_DSN (for PostgreSQL)")
+		}
+	}
+
+	switch backend {
+	case backendPostgres:
+		if pgDSN == "" {
+			if !devInsecure {
+				return storeConfig{}, errors.New("SAILOR_STORE_BACKEND=postgres requires SAILOR_PG_DSN (or SAILOR_V1_PG_DSN)")
+			}
+			pgDSN = "postgres://sailor:sailor@localhost:5433/sailor?sslmode=disable"
+		}
+		return storeConfig{backend: backendPostgres, pgDSN: pgDSN}, nil
+
+	case backendMongo:
+		if mongoURI == "" {
+			if !devInsecure {
+				return storeConfig{}, errors.New("SAILOR_STORE_BACKEND=mongo requires SAILOR_MONGO_URI")
+			}
+			mongoURI = "mongodb://localhost:27018/?replicaSet=rs0&directConnection=true"
+		}
+		return storeConfig{backend: backendMongo, mongoURI: mongoURI, mongoDB: mongoDB}, nil
+
+	default:
+		return storeConfig{}, fmt.Errorf("unknown SAILOR_STORE_BACKEND %q (expected %q or %q)", backend, backendMongo, backendPostgres)
+	}
+}
+
+// redactConnURI strips embedded credentials from a database URI/DSN before logging.
+func redactConnURI(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		// Keyword/value Postgres DSN or unparseable string: avoid logging raw value.
+		return "<redacted>"
+	}
+	u.User = nil
+	return u.String()
 }
 
 func main() {
-	log, _ := zap.NewDevelopment()
+	devInsecure := os.Getenv("SAILOR_V1_DEV_INSECURE") == "true"
+	log, _ := buildLogger(os.Getenv("SAILOR_LOG_FORMAT"), devInsecure)
 	defer log.Sync()
 
-	backend := getenv("SAILOR_STORE_BACKEND", backendPostgres)
-	port := getenv("SAILOR_V1_PORT", ":7766")
-	hostURL := getenv("SAILOR_V1_HOST_URL", "127.0.0.1"+port)
+	port := firstEnv("SAILOR_PORT", "SAILOR_V1_PORT")
+	if port == "" {
+		port = ":7766"
+	} else if !strings.Contains(port, ":") {
+		port = ":" + port
+	}
+	hostURL := firstEnv("SAILOR_HOST_URL", "SAILOR_V1_HOST_URL")
+	if hostURL == "" {
+		hostURL = "127.0.0.1" + port
+	}
+
+	storeCfg, err := resolveStoreConfig(os.Getenv, devInsecure)
+	if err != nil {
+		log.Fatal("database configuration failed", zap.Error(err))
+	}
 
 	masterKey, ephemeral, err := loadMasterKey(
 		os.Getenv("SAILOR_MASTER_KEY"),
-		os.Getenv("SAILOR_V1_DEV_INSECURE") == "true",
+		devInsecure,
 	)
 	if err != nil {
 		log.Fatal("master key configuration failed", zap.Error(err))
@@ -105,64 +212,60 @@ func main() {
 		ready  fasthttp.RequestHandler
 	)
 
-	switch backend {
+	switch storeCfg.backend {
 	case backendPostgres:
-		dsn := getenv("SAILOR_V1_PG_DSN", "postgres://sailor:sailor@localhost:5433/sailor?sslmode=disable")
-		pool, err := pgxpool.New(ctx, dsn)
+		pool, err := pgxpool.New(ctx, storeCfg.pgDSN)
 		if err != nil {
-			log.Fatal("connecting to postgres", zap.Error(err))
+			log.Fatal("connecting to postgres", zap.Error(err), zap.String("dsn", redactConnURI(storeCfg.pgDSN)))
 		}
 		defer pool.Close()
 		if err := pool.Ping(ctx); err != nil {
-			log.Fatal("postgres not reachable", zap.Error(err), zap.String("dsn", dsn))
+			log.Fatal("postgres not reachable", zap.Error(err), zap.String("dsn", redactConnURI(storeCfg.pgDSN)))
 		}
 		if err := pgstore.Migrate(ctx, pool); err != nil {
 			log.Fatal("applying schema", zap.Error(err))
 		}
 		s, pgPool, ready = pgstore.New(pool), pool, readyHandlerPG(pool)
+		log.Info("connected to postgres store", zap.String("dsn", redactConnURI(storeCfg.pgDSN)))
 
 	case backendMongo:
-		uri := getenv("SAILOR_MONGO_URI", "mongodb://localhost:27018/?replicaSet=rs0&directConnection=true")
-		dbName := getenv("SAILOR_MONGO_DB", "sailor")
-		client, err := mongo.Connect(mongostore.ClientOptions(uri))
+		client, err := mongo.Connect(mongostore.ClientOptions(storeCfg.mongoURI))
 		if err != nil {
-			log.Fatal("connecting to mongodb", zap.Error(err))
+			log.Fatal("connecting to mongodb", zap.Error(err), zap.String("uri", redactConnURI(storeCfg.mongoURI)))
 		}
 		defer func() { _ = client.Disconnect(context.Background()) }()
 		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err = client.Ping(pingCtx, nil)
 		cancel()
 		if err != nil {
-			log.Fatal("mongodb not reachable", zap.Error(err), zap.String("uri", uri))
+			log.Fatal("mongodb not reachable", zap.Error(err), zap.String("uri", redactConnURI(storeCfg.mongoURI)))
 		}
-		db := client.Database(dbName)
+		db := client.Database(storeCfg.mongoDB)
 		if report, err := mongostore.ConnectionPrivileges(ctx, db); err != nil {
 			log.Warn("reading mongodb connection privileges", zap.Error(err))
 		} else {
 			log.Info("mongodb connection privileges",
-				zap.String("database", dbName),
+				zap.String("database", storeCfg.mongoDB),
 				zap.Strings("users", report.Users),
 				zap.Any("privileges", report.Privileges),
 				zap.Bool("can_create_index", report.CanCreateIndex),
 			)
 			if !report.CanCreateIndex {
 				log.Warn("connection cannot create indexes on target database; Migrate will fail",
-					zap.String("database", dbName))
+					zap.String("database", storeCfg.mongoDB))
 			}
 		}
 		if err := mongostore.Migrate(ctx, db); err != nil {
 			log.Fatal("applying schema", zap.Error(err))
 		}
 		s, ready = mongostore.New(db), readyHandlerMongo(client)
-
-	default:
-		log.Fatal("unknown SAILOR_STORE_BACKEND", zap.String("backend", backend))
+		log.Info("connected to mongodb store", zap.String("uri", redactConnURI(storeCfg.mongoURI)), zap.String("database", storeCfg.mongoDB))
 	}
 
 	settings, rxSettings, consoleHosts, err := loadAndVerifySettings(ctx, s, envDefaults{
 		masterKey:    masterKey,
 		hostURL:      hostURL,
-		consoleHosts: splitHosts(getenv("SAILOR_V1_CONSOLE_HOSTS", "")),
+		consoleHosts: splitHosts(firstEnv("SAILOR_CONSOLE_HOSTS", "SAILOR_V1_CONSOLE_HOSTS")),
 	})
 	if err != nil {
 		log.Fatal("loading instance settings", zap.Error(err))
@@ -195,7 +298,7 @@ func main() {
 		go reconcile.Run(ctx, pgPool, reconciler, reconcile.DefaultLoopConfig())
 	} else {
 		log.Warn("reconciler not started: leader election (pg_try_advisory_lock) is Postgres-only",
-			zap.String("backend", backend))
+			zap.String("backend", storeCfg.backend))
 	}
 
 	r := router.New()

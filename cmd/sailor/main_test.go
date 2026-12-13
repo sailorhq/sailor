@@ -160,3 +160,66 @@ func TestBuildTLSConfig_RejectsHalfConfiguredTLS(t *testing.T) {
 	_, err = buildTLSConfig("", "/nonexistent/key.pem")
 	assert.Error(t, err)
 }
+
+func TestResolveStoreConfig_AutoSelectsAndValidatesMongoOrPostgres(t *testing.T) {
+	mapLookup := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	// Production with no env vars fails closed with clear message.
+	_, err := resolveStoreConfig(mapLookup(nil), false)
+	require.Error(t, err)
+
+	// Auto-selects mongo when only SAILOR_MONGO_URI is provided.
+	mongoCfg, err := resolveStoreConfig(mapLookup(map[string]string{
+		"SAILOR_MONGO_URI": "mongodb://user:pass@mongo-0.mongo:27017/?replicaSet=rs0",
+	}), false)
+	require.NoError(t, err)
+	assert.Equal(t, backendMongo, mongoCfg.backend)
+	assert.Equal(t, "sailor", mongoCfg.mongoDB)
+
+	// Auto-selects postgres when SAILOR_PG_DSN (or SAILOR_V1_PG_DSN) is provided.
+	pgCfg, err := resolveStoreConfig(mapLookup(map[string]string{
+		"SAILOR_PG_DSN": "postgres://u:p@pg.sailor.svc:5432/sailor?sslmode=require",
+	}), false)
+	require.NoError(t, err)
+	assert.Equal(t, backendPostgres, pgCfg.backend)
+	assert.Contains(t, pgCfg.pgDSN, "pg.sailor.svc")
+
+	// Ambiguous (both URIs set without SAILOR_STORE_BACKEND) fails closed.
+	_, err = resolveStoreConfig(mapLookup(map[string]string{
+		"SAILOR_MONGO_URI": "mongodb://mongo:27017",
+		"SAILOR_PG_DSN":    "postgres://pg:5432/sailor",
+	}), false)
+	require.Error(t, err)
+
+	// Explicit backend without its required URI fails closed in production.
+	_, err = resolveStoreConfig(mapLookup(map[string]string{
+		"SAILOR_STORE_BACKEND": "mongo",
+	}), false)
+	require.Error(t, err)
+
+	_, err = resolveStoreConfig(mapLookup(map[string]string{
+		"SAILOR_STORE_BACKEND": "postgres",
+	}), false)
+	require.Error(t, err)
+
+	// Dev insecure falls back to localhost defaults.
+	devCfg, err := resolveStoreConfig(mapLookup(nil), true)
+	require.NoError(t, err)
+	assert.Equal(t, backendPostgres, devCfg.backend)
+	assert.NotEmpty(t, devCfg.pgDSN)
+}
+
+func TestRedactConnURI_StripsCredentials(t *testing.T) {
+	redacted := redactConnURI("mongodb://admin:supersecret@mongo-0.sailor.svc:27017/sailor?replicaSet=rs0")
+	assert.NotContains(t, redacted, "supersecret")
+	assert.NotContains(t, redacted, "admin")
+	assert.Contains(t, redacted, "mongo-0.sailor.svc:27017")
+
+	pgRedacted := redactConnURI("postgres://sailor:mysecret@pg.sailor.svc:5432/sailor?sslmode=require")
+	assert.NotContains(t, pgRedacted, "mysecret")
+	assert.Contains(t, pgRedacted, "pg.sailor.svc:5432")
+
+	assert.Equal(t, "<redacted>", redactConnURI("host=localhost user=sailor password=secret dbname=sailor"))
+}
