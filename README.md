@@ -21,7 +21,7 @@
 
 Modern engineering teams outgrow scattered `.env` files, unvalidated ConfigMaps, and over-engineered enterprise vaults fast. Sailor gives developers and platform teams one cohesive workflow: author versioned configs and secrets, guard every change with executable JavaScript policies, fan out updates to Kubernetes or live SDK consumers, and verify which running instances have actually converged.
 
-## ✨ Why Sailor v1?
+## ✨ Why Sailor?
 
 - **Ship config changes without CI rebuilds**: Decouple runtime configuration and secret updates from container image builds. Validate, version, and activate changes in seconds.
 - **Unified resource model**: Manage structured configurations (`json`, `yaml`, `toml`, or raw text) and encrypted secrets under one consistent `namespace/app/resource` hierarchy.
